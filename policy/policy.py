@@ -8,7 +8,8 @@ from redbot.core.bot import Red
 
 log = logging.getLogger("red.sablinova.policy")
 
-DEFAULT_POLICY_URL = "https://github.com/Sablinova/privacy-policy"
+DEFAULT_POLICY_URL = "https://sablinova.com/privacy-policy/"
+ISSUES_URL = "https://github.com/Sablinova/privacy-policy/issues"
 
 
 class Policy(commands.Cog):
@@ -78,7 +79,7 @@ class Policy(commands.Cog):
             name="Opt-Out & Deletion",
             value=(
                 "- Server admins can set ignored channels/roles or turn off logging modules anytime.\n"
-                f"- Need data removed? Open a request via [GitHub Issues]({policy_url}/issues) or contact `Sablinova`."
+                f"- Need data removed? Open a request via [GitHub Issues]({ISSUES_URL}) or contact `Sablinova`."
             ),
             inline=False,
         )
