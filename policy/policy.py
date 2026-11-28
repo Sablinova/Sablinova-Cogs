@@ -8,7 +8,7 @@ from redbot.core.bot import Red
 
 log = logging.getLogger("red.sablinova.policy")
 
-DEFAULT_POLICY_URL = "https://sablinova.com/privacy-policy/"
+DEFAULT_POLICY_URL = "https://project.sablinova.com/privacy-policy"
 ISSUES_URL = "https://github.com/Sablinova/privacy-policy/issues"
 
 
