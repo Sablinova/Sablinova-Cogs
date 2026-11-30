@@ -1,0 +1,15 @@
+{
+    "name": "DenuvoWatch",
+    "short": "Steam watchlist tracker for Denuvo, builds and releases",
+    "description": "Watches a list of Steam games and posts embeds when Denuvo is added or removed, when a new build or depot update lands (with size change), when advanced access starts, and when a game is about to release or has released. Supports per-server watchlists, mirroring another server's list, JSON import/export, and hybrid commands such as /dadd, /dremove, /dlist, /dcheck, /dupcoming and /ddepots.",
+    "end_user_data_statement": "This cog stores Discord server IDs, notification channel IDs, the role or user ID to ping, and each server's watchlist of Steam AppIDs. It does not store message content or any other user data.",
+    "install_msg": "DenuvoWatch installed. Set the notification channel with `[p]denuvowatch channel #channel`, then add games with `[p]dadd <name or AppID>`.",
+    "author": ["DarKnight"],
+    "required_cogs": {},
+    "requirements": ["requests", "aiohttp", "beautifulsoup4"],
+    "tags": ["steam", "denuvo", "tracker", "notifications", "gaming"],
+    "min_bot_version": "3.5.0",
+    "hidden": false,
+    "disabled": false,
+    "type": "COG"
+}
