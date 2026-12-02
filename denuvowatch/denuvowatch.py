@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import re
 from datetime import datetime, timezone
 from typing import Optional, Literal
@@ -484,17 +485,18 @@ def normalize_game_name(name: str) -> str:
     name = name.lower()
     return name
 
-async def resolve_best_game_match(query: str, app_type: str = "game") -> Optional[int]:
+async def resolve_best_game_match(query: str, app_type: str = "game", runner=None) -> Optional[int]:
     """Search Steam and return the AppID of the best-matching item of the given
     Steam store type ('game', 'dlc', 'demo', 'application', 'video', 'music', 'hardware')."""
-    raw_candidates = await asyncio.to_thread(search_steam, query)
+    run_blocking = runner or asyncio.to_thread
+    raw_candidates = await run_blocking(search_steam, query)
     raw_candidates = raw_candidates[:10]
     if not raw_candidates:
         return None
 
     matched_candidates = []
     for c in raw_candidates:
-        details = await asyncio.to_thread(fetch_app_details, c["appid"])
+        details = await run_blocking(fetch_app_details, c["appid"])
         if details.get("type") == app_type:
             matched_candidates.append(c)
         if len(matched_candidates) >= 5:
@@ -823,6 +825,19 @@ class DenuvoWatch(commands.Cog):
         # overwrite each other or double-notify.
         self._check_lock = asyncio.Lock()
 
+        # Dedicated bounded executor so 67+ Steam checks never saturate Python's
+        # default ThreadPoolExecutor (which ReTrigger and other cogs depend on).
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="denuvowatch")
+        self._io_sem = asyncio.Semaphore(4)
+
+    async def _run_in_pool(self, func, *args, **kwargs):
+        """Run blocking Steam/HTTP work inside DenuvoWatch's bounded executor."""
+        loop = asyncio.get_running_loop()
+        async with self._io_sem:
+            if kwargs:
+                return await loop.run_in_executor(self._executor, lambda: func(*args, **kwargs))
+            return await loop.run_in_executor(self._executor, func, *args)
+
     # ── lifecycle ────────────────────────────────────────────────────────
     async def cog_load(self):
         self._startup_task = asyncio.create_task(self._startup_sequence())
@@ -839,6 +854,7 @@ class DenuvoWatch(commands.Cog):
             *self._pending_release_confirms.values(),
         ):
             task.cancel()
+        self._executor.shutdown(wait=False, cancel_futures=True)
         asyncio.create_task(self.session.close())
 
     async def _startup_sequence(self):
@@ -982,7 +998,7 @@ class DenuvoWatch(commands.Cog):
             await asyncio.sleep(120)
             appid = int(appid_str)
 
-            recheck = await asyncio.to_thread(get_game_snapshot, appid)
+            recheck = await self._run_in_pool(get_game_snapshot, appid)
             if recheck is None:
                 return
 
@@ -1029,7 +1045,7 @@ class DenuvoWatch(commands.Cog):
             await asyncio.sleep(120)
             appid = int(appid_str)
 
-            recheck = await asyncio.to_thread(get_game_snapshot, appid)
+            recheck = await self._run_in_pool(get_game_snapshot, appid)
             if recheck is None:
                 return
             if recheck.get("coming_soon"):
@@ -1149,7 +1165,7 @@ class DenuvoWatch(commands.Cog):
             async def check_single(appid_str, old):
                 await asyncio.sleep(0.5)
                 appid = int(appid_str)
-                new = await asyncio.to_thread(get_game_snapshot, appid)
+                new = await self._run_in_pool(get_game_snapshot, appid)
                 if new is None:
                     return appid_str, None
                 return appid_str, new
@@ -1201,7 +1217,7 @@ class DenuvoWatch(commands.Cog):
                 build_actually_changed = False 
                 if old_build and new_build and old_build != new_build:
                     changed_appids.add(appid_str)
-                    _, _, new_manifests, new_depot_sizes = await asyncio.to_thread(fetch_build_id, appid)
+                    _, _, new_manifests, new_depot_sizes = await self._run_in_pool(fetch_build_id, appid)
                     old_manifests = old.get("manifests", {})
                     if new_manifests != old_manifests:
                         build_actually_changed = True
@@ -1322,7 +1338,7 @@ class DenuvoWatch(commands.Cog):
                 refresh_targets = [a for a in target_ids if a not in changed_appids]
 
                 async def refresh_single(appid_str):
-                    _, _, manifests, depot_sizes = await asyncio.to_thread(fetch_build_id, int(appid_str))
+                    _, _, manifests, depot_sizes = await self._run_in_pool(fetch_build_id, int(appid_str))
                     return appid_str, manifests, depot_sizes
 
                 refresh_results = await asyncio.gather(*[refresh_single(a) for a in refresh_targets])
@@ -1339,7 +1355,7 @@ class DenuvoWatch(commands.Cog):
                 ]
 
                 async def aa_single(appid_str):
-                    ts = await asyncio.to_thread(fetch_advance_access, int(appid_str))
+                    ts = await self._run_in_pool(fetch_advance_access, int(appid_str))
                     return appid_str, ts
 
                 aa_results = await asyncio.gather(*[aa_single(a) for a in aa_targets])
@@ -1381,12 +1397,12 @@ class DenuvoWatch(commands.Cog):
             # Already tracked by another guild — just subscribe, no API call.
             entry = games[appid_str]
         else:
-            snapshot = await asyncio.to_thread(get_game_snapshot, appid)
+            snapshot = await self._run_in_pool(get_game_snapshot, appid)
             if snapshot is None:
                 await send_func(f"❌ Couldn't fetch data for AppID `{appid}`.")
                 return
 
-            _, _, manifests, depot_sizes = await asyncio.to_thread(fetch_build_id, appid)
+            _, _, manifests, depot_sizes = await self._run_in_pool(fetch_build_id, appid)
 
             entry = {
                 "name": snapshot["name"],
@@ -1403,7 +1419,7 @@ class DenuvoWatch(commands.Cog):
                     entry["release_precision"] = snapshot["release_precision"]
                 if snapshot.get("release_label") and not exact_release_ts(entry):
                     entry["release_label"] = snapshot["release_label"]
-                aa_ts = await asyncio.to_thread(fetch_advance_access, appid)
+                aa_ts = await self._run_in_pool(fetch_advance_access, appid)
                 if aa_ts:
                     entry["advance_access_ts"] = aa_ts
             else:
@@ -1453,7 +1469,7 @@ class DenuvoWatch(commands.Cog):
     async def fetch_dlc_depots_info(self, dlc_appid: int) -> dict[str, int]:
         depot_sizes = {}
         try:
-            r = await asyncio.to_thread(
+            r = await self._run_in_pool(
                 requests.get,
                 f"https://api.steamcmd.net/v1/info/{dlc_appid}",
                 headers=HEADERS,
@@ -1500,13 +1516,13 @@ class DenuvoWatch(commands.Cog):
     async def get_total_size_with_dlc(self, appid: int) -> tuple[int, dict[str, int]]:
         """Dynamic DLC size lookup used exclusively for ad-hoc / unwatched checks."""
         # 1. Base game depots (via fetch_build_id which includes SUBDLC_APPIDS)
-        _, _, _, base_depots = await asyncio.to_thread(fetch_build_id, appid)
+        _, _, _, base_depots = await self._run_in_pool(fetch_build_id, appid)
         depot_sizes = dict(base_depots)
 
         # 2. Discover all DLC AppIDs
-        details = await asyncio.to_thread(fetch_app_details, appid)
+        details = await self._run_in_pool(fetch_app_details, appid)
         store_dlc_ids = set((details or {}).get("dlc", []))
-        steamcmd_dlc_ids = set(await asyncio.to_thread(get_dlc_appids_from_steamcmd, appid))
+        steamcmd_dlc_ids = set(await self._run_in_pool(get_dlc_appids_from_steamcmd, appid))
         all_dlc_ids = store_dlc_ids | steamcmd_dlc_ids
 
         # 3. Fetch sizes for all discovered DLCs concurrently
@@ -1535,13 +1551,13 @@ class DenuvoWatch(commands.Cog):
         async with ctx.typing():
             if query.isdigit():
                 appid = int(query)
-                snapshot = await asyncio.to_thread(get_game_snapshot, appid)
+                snapshot = await self._run_in_pool(get_game_snapshot, appid)
                 if snapshot is None:
                     await ctx.send(f"❌ Couldn't find a game with AppID `{appid}`.")
                     return
                 candidates = [{"appid": appid, "name": snapshot["name"]}]
             else:
-                raw_candidates = await asyncio.to_thread(search_steam, query)
+                raw_candidates = await self._run_in_pool(search_steam, query)
                 raw_candidates = raw_candidates[:10]
                 if not raw_candidates:
                     await ctx.send("❌ No results found on Steam.")
@@ -1552,7 +1568,7 @@ class DenuvoWatch(commands.Cog):
                 else:
                     candidates = []
                     for c in raw_candidates:
-                        details = await asyncio.to_thread(fetch_app_details, c["appid"])
+                        details = await self._run_in_pool(fetch_app_details, c["appid"])
                         if details.get("type") == "game":
                             candidates.append(c)
                         if len(candidates) >= 5:
@@ -1605,7 +1621,7 @@ class DenuvoWatch(commands.Cog):
         else:
             try:
                 results = await asyncio.wait_for(
-                    asyncio.to_thread(search_steam, current), timeout=2.5
+                    self._run_in_pool(search_steam, current), timeout=2.5
                 )
             except Exception:
                 return []  # never let autocomplete hang past Discord's ~3s window
@@ -1743,7 +1759,7 @@ class DenuvoWatch(commands.Cog):
                             appid = int(appid_str)
                             break
                 if appid is None:
-                    appid = await resolve_best_game_match(query, item_type)
+                    appid = await resolve_best_game_match(query, item_type, runner=self._run_in_pool)
 
             if appid is None:
                 await ctx.send(f"❌ Couldn't resolve `{query}` to a Steam {item_type}.")
@@ -1770,12 +1786,12 @@ class DenuvoWatch(commands.Cog):
                     "advance_access_ts": stored.get("advance_access_ts"),
                 }
             else:
-                snapshot = await asyncio.to_thread(get_game_snapshot, appid)
+                snapshot = await self._run_in_pool(get_game_snapshot, appid)
                 if snapshot is None:
                     await ctx.send(f"❌ Couldn't fetch data for AppID `{appid}`.")
                     return
                 if snapshot.get("coming_soon"):
-                    snapshot["advance_access_ts"] = await asyncio.to_thread(fetch_advance_access, appid)
+                    snapshot["advance_access_ts"] = await self._run_in_pool(fetch_advance_access, appid)
 
             depot_sizes = stored.get("depot_sizes", {})
             if not depot_sizes:
