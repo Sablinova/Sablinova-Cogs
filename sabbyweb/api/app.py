@@ -1,0 +1,1038 @@
+"""
+aiohttp HTTP & SSE application for the Project Sablinova web portal (SabbyWeb).
+Runs inside the Red-DiscordBot process on 127.0.0.1:8765 behind Cloudflare Tunnel.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import logging
+import os
+import secrets
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode
+
+import aiohttp
+from aiohttp import web
+
+from .security import (
+    CSRF_HEADER_NAME,
+    OAUTH_STATE_COOKIE_NAME,
+    OAUTH_STATE_TTL_SECONDS,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    TokenBucketLimiter,
+    create_session_token,
+    derive_csrf_token,
+    parse_session_token,
+    redact_log_line,
+    sign_payload,
+    verify_csrf_token,
+    verify_payload,
+)
+from .settings_schema import (
+    EDITABLE_GUILD_KEYS,
+    ValidationError,
+    serialize_schema,
+    validate_guild_settings_patch,
+)
+
+log = logging.getLogger("red.sablinova.sabbyweb.api")
+
+DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_OAUTH_AUTHORIZE = "https://discord.com/oauth2/authorize"
+HIDDEN_PUBLIC_COGS: Set[str] = {"Dev", "SabbyWeb", "Shell", "ConsoleLogs"}
+
+
+def _client_ip(request: web.Request) -> str:
+    cf_ip = request.headers.get("CF-Connecting-IP")
+    if cf_ip:
+        return cf_ip.strip()
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote or "unknown"
+
+
+def _is_bot_owner_privilege(priv: Any) -> bool:
+    if priv is None:
+        return False
+    pname = str(getattr(priv, "name", priv)).upper()
+    if "BOT_OWNER" in pname or (pname == "OWNER"):
+        return True
+    try:
+        # Redbot PrivilegeLevel.BOT_OWNER == 6 (NONE=0, MOD=1, ADMIN=2, GUILD_OWNER=3)
+        if isinstance(priv, int) and not isinstance(priv, bool) and int(priv) >= 5:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_owner_check(check: Any) -> bool:
+    name = f"{getattr(check, '__qualname__', '')} {getattr(check, '__name__', '')}".lower()
+    if "is_owner" in name or "bot_owner" in name:
+        return True
+    req = getattr(check, "requires", None)
+    if req is not None and _is_bot_owner_privilege(getattr(req, "privilege_level", None)):
+        return True
+    return False
+
+
+def _command_is_public(cmd: Any) -> bool:
+    if getattr(cmd, "hidden", False):
+        return False
+    if not getattr(cmd, "enabled", True):
+        return False
+    cog_name = getattr(cmd, "cog_name", None) or ""
+    if cog_name in HIDDEN_PUBLIC_COGS:
+        return False
+    cur = cmd
+    while cur is not None:
+        if getattr(cur, "hidden", False):
+            return False
+        requires = getattr(cur, "requires", None)
+        if requires is not None and _is_bot_owner_privilege(getattr(requires, "privilege_level", None)):
+            return False
+        for chk in getattr(cur, "checks", []) or []:
+            if _is_owner_check(chk):
+                return False
+        cur = getattr(cur, "parent", None)
+    return True
+
+
+def _collect_public_commands(bot: Any, prefix: str) -> Dict[str, Any]:
+    commands_out: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    cog_counts: Dict[str, int] = {}
+
+    walk_fn = getattr(bot, "walk_commands", None)
+    if callable(walk_fn):
+        for cmd in walk_fn():
+            if not _command_is_public(cmd):
+                continue
+            qname = str(getattr(cmd, "qualified_name", getattr(cmd, "name", ""))).strip()
+            if not qname or ("prefix", qname) in seen:
+                continue
+            seen.add(("prefix", qname))
+            cog_name = str(getattr(cmd, "cog_name", None) or "Core")
+            sig = str(getattr(cmd, "signature", "") or "").strip()
+            usage = f"{prefix}{qname} {sig}".strip()
+            desc = (
+                getattr(cmd, "short_doc", None)
+                or getattr(cmd, "help", None)
+                or getattr(cmd, "description", None)
+                or ""
+            )
+            desc_line = str(desc).strip().splitlines()[0] if str(desc).strip() else ""
+            aliases = [str(a) for a in (getattr(cmd, "aliases", None) or []) if a]
+            commands_out.append({
+                "name": qname,
+                "kind": "prefix",
+                "cog": cog_name,
+                "description": desc_line[:240],
+                "usage": usage,
+                "aliases": aliases,
+            })
+            cog_counts[cog_name] = cog_counts.get(cog_name, 0) + 1
+
+    # Also collect app / slash commands from bot.tree if available
+    tree = getattr(bot, "tree", None)
+    get_tree_cmds = getattr(tree, "get_commands", None)
+    if callable(get_tree_cmds):
+        try:
+            for sc in get_tree_cmds():
+                sname = str(getattr(sc, "qualified_name", getattr(sc, "name", ""))).strip()
+                if not sname or ("slash", sname) in seen:
+                    continue
+                binding = getattr(sc, "binding", None)
+                cog_name = type(binding).__name__ if binding is not None else "Slash"
+                if cog_name in HIDDEN_PUBLIC_COGS:
+                    continue
+                seen.add(("slash", sname))
+                params = getattr(sc, "parameters", None) or []
+                param_sig = " ".join(
+                    f"<{p.name}>" if getattr(p, "required", True) else f"[{p.name}]"
+                    for p in params
+                    if hasattr(p, "name")
+                )
+                usage = f"/{sname} {param_sig}".strip()
+                desc = str(getattr(sc, "description", "") or "").strip()
+                commands_out.append({
+                    "name": sname,
+                    "kind": "slash",
+                    "cog": cog_name,
+                    "description": desc[:240],
+                    "usage": usage,
+                    "aliases": [],
+                })
+                cog_counts[cog_name] = cog_counts.get(cog_name, 0) + 1
+        except Exception as exc:
+            log.debug("Could not enumerate app tree commands: %s", exc)
+
+    commands_out.sort(key=lambda c: (c["cog"].lower(), c["name"].lower()))
+    cogs_list = [
+        {"name": k, "count": v}
+        for k, v in sorted(cog_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+    return {
+        "prefix": prefix,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "total": len(commands_out),
+        "cogs": cogs_list,
+        "commands": commands_out,
+    }
+
+
+def _discord_avatar_url(user_id: int, avatar_hash: Optional[str]) -> str:
+    if avatar_hash:
+        ext = "gif" if str(avatar_hash).startswith("a_") else "png"
+        return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.{ext}?size=128"
+    idx = (int(user_id) >> 22) % 6
+    return f"https://cdn.discordapp.com/embed/avatars/{idx}.png"
+
+
+def _guild_icon_url(guild: Any) -> Optional[str]:
+    icon = getattr(guild, "icon", None)
+    if icon is None:
+        return None
+    url = getattr(icon, "url", None)
+    if url:
+        return str(url)
+    if isinstance(icon, str) and icon:
+        return f"https://cdn.discordapp.com/icons/{guild.id}/{icon}.png?size=128"
+    return None
+
+
+def _bot_avatar_url(bot: Any) -> Optional[str]:
+    user = getattr(bot, "user", None)
+    if not user:
+        return None
+    da = getattr(user, "display_avatar", None)
+    if da is not None and getattr(da, "url", None):
+        return str(da.url)
+    return _discord_avatar_url(int(user.id), getattr(user, "avatar", None))
+
+
+async def _is_bot_owner(bot: Any, user_id: int) -> bool:
+    is_owner_fn = getattr(bot, "is_owner", None)
+    if not callable(is_owner_fn):
+        return False
+
+    class _IdStub:
+        def __init__(self, uid: int) -> None:
+            self.id = uid
+
+    try:
+        res = is_owner_fn(_IdStub(int(user_id)))
+        if asyncio.iscoroutine(res):
+            res = await res
+        return bool(res)
+    except Exception:
+        return False
+
+
+async def _get_managed_guild(bot: Any, user_id: int, guild_id: int) -> Optional[Any]:
+    get_guild = getattr(bot, "get_guild", None)
+    if not callable(get_guild):
+        return None
+    guild = get_guild(int(guild_id))
+    if guild is None:
+        return None
+    if getattr(guild, "owner_id", None) == int(user_id):
+        return guild
+
+    member = guild.get_member(int(user_id)) if hasattr(guild, "get_member") else None
+    if member is None and hasattr(guild, "fetch_member"):
+        try:
+            member = await guild.fetch_member(int(user_id))
+        except Exception:
+            member = None
+    if member is None:
+        return None
+
+    perms = getattr(member, "guild_permissions", None)
+    if perms is None:
+        return None
+    if getattr(perms, "administrator", False) or getattr(perms, "manage_guild", False):
+        return guild
+    return None
+
+
+def _inspect_sabbycore_runtime_caches() -> Dict[str, Any]:
+    """Safely inspects SabbyCore's live llm.client cooldown & model discovery caches without leaking secrets."""
+    mod = sys.modules.get("sabbycore.llm.client")
+    if mod is None:
+        # Try locating loaded module by suffix in case of Redbot cog import prefix
+        for mname, mobj in list(sys.modules.items()):
+            if mname.endswith("sabbycore.llm.client"):
+                mod = mobj
+                break
+    if mod is None:
+        return {
+            "active_fallback": None,
+            "cooldowns": [],
+            "discovered_models": [],
+            "models_cache_expires_in": None,
+        }
+
+    now = time.monotonic()
+    cooldowns: List[Dict[str, Any]] = []
+    raw_unavail = getattr(mod, "_UNAVAILABLE_MODELS", {}) or {}
+    for k, exp in list(raw_unavail.items()):
+        rem = exp - now
+        if rem > 0:
+            parts = str(k).split("|")
+            endpoint_url = parts[0] if parts else "unknown"
+            model_id = parts[-1] if len(parts) >= 3 else str(k)
+            cooldowns.append({
+                "endpoint": endpoint_url,
+                "model": model_id,
+                "remaining_seconds": int(rem),
+            })
+
+    active_fallback: Optional[Dict[str, Any]] = None
+    raw_last_good = getattr(mod, "_LAST_WORKING_AUTO_MODEL", {}) or {}
+    ttl = float(getattr(mod, "DEFAULT_AUTO_BACKUP_TTL", 86400.0))
+    for k, val in list(raw_last_good.items()):
+        if isinstance(val, tuple) and len(val) == 2:
+            ts, model_id = val
+            age = now - ts
+            if age <= ttl:
+                endpoint_url = str(k).split("|")[0]
+                active_fallback = {
+                    "endpoint": endpoint_url,
+                    "model": str(model_id),
+                    "active_for_seconds": int(max(0, age)),
+                    "remaining_seconds": int(max(0, ttl - age)),
+                }
+                break
+
+    discovered: List[str] = []
+    cache_expires_in: Optional[int] = None
+    raw_cache = getattr(mod, "_MODELS_CACHE", {}) or {}
+    for _k, val in list(raw_cache.items()):
+        if isinstance(val, tuple) and len(val) == 2:
+            exp, ids = val
+            if exp > now and ids:
+                discovered = [str(i) for i in ids]
+                cache_expires_in = int(exp - now)
+                break
+
+    return {
+        "active_fallback": active_fallback,
+        "cooldowns": sorted(cooldowns, key=lambda c: c["model"]),
+        "discovered_models": discovered,
+        "models_cache_expires_in": cache_expires_in,
+    }
+
+
+def _safe_endpoint_host(raw_endpoint: Optional[str]) -> str:
+    if not raw_endpoint:
+        return "unconfigured"
+    from urllib.parse import urlparse
+
+    parsed = urlparse(str(raw_endpoint).strip())
+    return parsed.netloc or str(raw_endpoint).strip()
+
+
+def build_app(cog: Any) -> web.Application:
+    """Builds the aiohttp web.Application wired to the live SabbyWeb cog instance."""
+    limiter = TokenBucketLimiter()
+    commands_cache: Dict[str, Any] = {"expires": 0.0, "data": None}
+    user_profiles: Dict[int, Dict[str, Any]] = {}  # ephemeral in-memory profile cache (no OAuth tokens)
+
+    def _allowed_origins() -> Set[str]:
+        origins: Set[str] = set()
+        fe = str(getattr(cog, "frontend_origin", "https://project.sablinova.com") or "").rstrip("/")
+        if fe:
+            origins.add(fe)
+        for extra in getattr(cog, "allowed_dev_origins", ()) or ():
+            clean = str(extra).rstrip("/")
+            if clean:
+                origins.add(clean)
+        return origins
+
+    def _session_secret() -> str:
+        return str(getattr(cog, "session_secret", "") or "")
+
+    def _oauth_redirect_uri() -> str:
+        return str(getattr(cog, "oauth_redirect_uri", "https://api.project.sablinova.com/auth/callback"))
+
+    def _is_secure_cookie() -> bool:
+        return _oauth_redirect_uri().lower().startswith("https://")
+
+    @web.middleware
+    async def cors_and_errors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+        origin = (request.headers.get("Origin") or "").rstrip("/")
+        allowed = _allowed_origins()
+        origin_allowed = bool(origin and origin in allowed)
+
+        if request.method == "OPTIONS":
+            resp = web.Response(status=204)
+        else:
+            try:
+                resp = await handler(request)
+            except web.HTTPException as http_exc:
+                if origin_allowed:
+                    http_exc.headers["Access-Control-Allow-Origin"] = origin
+                    http_exc.headers["Access-Control-Allow-Credentials"] = "true"
+                    http_exc.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
+                    http_exc.headers["Access-Control-Allow-Headers"] = f"Content-Type, {CSRF_HEADER_NAME}"
+                    http_exc.headers["Vary"] = "Origin"
+                http_exc.headers.setdefault("X-Content-Type-Options", "nosniff")
+                raise
+            except Exception as exc:
+                log.error("Unhandled error in SabbyWeb route %s: %s", request.path, exc, exc_info=True)
+                resp = web.json_response({"error": "Internal server error."}, status=500)
+
+        if origin_allowed:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Credentials"] = "true"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = f"Content-Type, {CSRF_HEADER_NAME}"
+            resp.headers["Vary"] = "Origin"
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return resp
+
+    def _require_session(request: web.Request) -> Dict[str, int]:
+        secret = _session_secret()
+        if not secret:
+            raise web.HTTPServiceUnavailable(
+                text=json.dumps({"error": "Session signing is not initialized."}),
+                content_type="application/json",
+            )
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        sess = parse_session_token(cookie_val, secret)
+        if not sess:
+            raise web.HTTPUnauthorized(
+                text=json.dumps({"error": "Authentication required."}),
+                content_type="application/json",
+            )
+        return sess
+
+    def _require_csrf_and_origin(request: web.Request, sess: Dict[str, int]) -> None:
+        origin = (request.headers.get("Origin") or "").rstrip("/")
+        if not origin or origin not in _allowed_origins():
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "Invalid or missing request Origin."}),
+                content_type="application/json",
+            )
+        provided_csrf = request.headers.get(CSRF_HEADER_NAME)
+        if not verify_csrf_token(provided_csrf, sess["uid"], sess["exp"], _session_secret()):
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "Invalid or missing CSRF token."}),
+                content_type="application/json",
+            )
+
+    def _enforce_rate_limit(request: web.Request, bucket: str, capacity: float, refill_per_sec: float) -> None:
+        key = f"{bucket}:{_client_ip(request)}"
+        if not limiter.allow(key, capacity=capacity, refill_per_sec=refill_per_sec):
+            raise web.HTTPTooManyRequests(
+                text=json.dumps({"error": "Too many requests. Slow down and try again."}),
+                content_type="application/json",
+            )
+
+    # ── Public Routes ────────────────────────────────────────────────────────
+
+    async def handle_public_status(request: web.Request) -> web.Response:
+        _enforce_rate_limit(request, "pub_status", capacity=60.0, refill_per_sec=2.0)
+        bot = cog.bot
+        bot_user = getattr(bot, "user", None)
+        bot_id = int(bot_user.id) if bot_user else None
+        bot_name = getattr(bot_user, "name", "Project Sablinova") if bot_user else "Project Sablinova"
+
+        guilds = list(getattr(bot, "guilds", []) or [])
+        user_count = sum(int(getattr(g, "member_count", 0) or 0) for g in guilds)
+        cog_count = len(getattr(bot, "cogs", {}) or {})
+        raw_lat = getattr(bot, "latency", None)
+        latency_ms = round(float(raw_lat) * 1000.0, 1) if isinstance(raw_lat, (int, float)) and raw_lat == raw_lat else None
+
+        started_at = getattr(cog, "started_at", time.time())
+        uptime_seconds = int(max(0, time.time() - started_at))
+        history = [
+            {"ts": int(ts), "ms": round(float(ms), 1)}
+            for ts, ms in list(getattr(cog, "latency_history", []))
+        ]
+
+        ai_model = None
+        ai_active_fallback = None
+        sc = bot.get_cog("SabbyCore") if hasattr(bot, "get_cog") else None
+        if sc is not None and hasattr(sc, "config_manager"):
+            try:
+                m_cfg = await sc.config_manager.get_model_settings()
+                ai_model = m_cfg.get("model")
+            except Exception:
+                pass
+        rt_cache = _inspect_sabbycore_runtime_caches()
+        if rt_cache.get("active_fallback"):
+            ai_active_fallback = rt_cache["active_fallback"]["model"]
+
+        invite_url = (
+            f"https://discord.com/oauth2/authorize?client_id={bot_id}&permissions=8&scope=bot%20applications.commands"
+            if bot_id
+            else None
+        )
+
+        return web.json_response({
+            "online": bool(bot_user),
+            "bot_name": bot_name,
+            "bot_id": str(bot_id) if bot_id else None,
+            "avatar_url": _bot_avatar_url(bot),
+            "invite_url": invite_url,
+            "prefix": str(getattr(cog, "primary_prefix", "-") or "-"),
+            "uptime_seconds": uptime_seconds,
+            "started_at": datetime.datetime.fromtimestamp(started_at, tz=datetime.timezone.utc).isoformat(),
+            "latency_ms": latency_ms,
+            "latency_history": history,
+            "guild_count": len(guilds),
+            "user_count": user_count,
+            "cog_count": cog_count,
+            "ai_model": ai_model,
+            "ai_active_fallback": ai_active_fallback,
+        })
+
+    async def handle_public_commands(request: web.Request) -> web.Response:
+        _enforce_rate_limit(request, "pub_cmds", capacity=60.0, refill_per_sec=2.0)
+        now = time.monotonic()
+        if commands_cache["data"] is not None and now < commands_cache["expires"]:
+            return web.json_response(commands_cache["data"])
+        prefix = str(getattr(cog, "primary_prefix", "-") or "-")
+        data = _collect_public_commands(cog.bot, prefix)
+        commands_cache["data"] = data
+        commands_cache["expires"] = now + 600.0  # 10 minutes
+        return web.json_response(data)
+
+    # ── Discord OAuth2 Routes ────────────────────────────────────────────────
+
+    async def handle_auth_login(request: web.Request) -> web.Response:
+        _enforce_rate_limit(request, "auth", capacity=10.0, refill_per_sec=10.0 / 60.0)
+        bot_user = getattr(cog.bot, "user", None)
+        client_id = str(getattr(cog, "oauth_client_id", "") or (bot_user.id if bot_user else ""))
+        client_secret = str(getattr(cog, "oauth_client_secret", "") or "")
+        if not client_id or not client_secret:
+            return web.json_response(
+                {"error": "Discord OAuth is not configured yet. Ask the bot owner to set it up."},
+                status=503,
+            )
+
+        nonce = secrets.token_urlsafe(24)
+        state_token = sign_payload(
+            {"nonce": nonce, "exp": int(time.time() + OAUTH_STATE_TTL_SECONDS)},
+            _session_secret(),
+        )
+        qs = urlencode({
+            "client_id": client_id,
+            "redirect_uri": _oauth_redirect_uri(),
+            "response_type": "code",
+            "scope": "identify guilds",
+            "state": state_token,
+            "prompt": "none",
+        })
+        resp = web.Response(status=302, headers={"Location": f"{DISCORD_OAUTH_AUTHORIZE}?{qs}"})
+        resp.set_cookie(
+            OAUTH_STATE_COOKIE_NAME,
+            state_token,
+            max_age=OAUTH_STATE_TTL_SECONDS,
+            httponly=True,
+            secure=_is_secure_cookie(),
+            samesite="Lax",
+            path="/",
+        )
+        return resp
+
+    async def handle_auth_callback(request: web.Request) -> web.Response:
+        _enforce_rate_limit(request, "auth", capacity=10.0, refill_per_sec=10.0 / 60.0)
+        fe = str(getattr(cog, "frontend_origin", "https://project.sablinova.com")).rstrip("/")
+
+        err = request.query.get("error")
+        if err:
+            return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error={err}"})
+
+        code = request.query.get("code")
+        state_param = request.query.get("state")
+        state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+        secret = _session_secret()
+
+        if (
+            not code
+            or not state_param
+            or not state_cookie
+            or not secrets.compare_digest(state_param, state_cookie)
+            or not verify_payload(state_param, secret)
+        ):
+            return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=invalid_state"})
+
+        bot_user = getattr(cog.bot, "user", None)
+        client_id = str(getattr(cog, "oauth_client_id", "") or (bot_user.id if bot_user else ""))
+        client_secret = str(getattr(cog, "oauth_client_secret", "") or "")
+        if not client_id or not client_secret:
+            return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=oauth_unconfigured"})
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+                token_resp = await session.post(
+                    f"{DISCORD_API_BASE}/oauth2/token",
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": _oauth_redirect_uri(),
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                if token_resp.status != 200:
+                    log.warning("Discord OAuth token exchange returned HTTP %s", token_resp.status)
+                    return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=token_exchange_failed"})
+                token_json = await token_resp.json()
+                access_token = token_json.get("access_token")
+                if not access_token:
+                    return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=missing_token"})
+
+                me_resp = await session.get(
+                    f"{DISCORD_API_BASE}/users/@me",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                # Access token is never stored beyond this request scope
+                if me_resp.status != 200:
+                    return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=profile_fetch_failed"})
+                me_json = await me_resp.json()
+        except Exception as exc:
+            log.warning("Discord OAuth callback error: %s", exc)
+            return web.Response(status=302, headers={"Location": f"{fe}/dashboard?auth_error=network_error"})
+
+        uid = int(me_json["id"])
+        user_profiles[uid] = {
+            "username": str(me_json.get("username") or ""),
+            "display_name": str(me_json.get("global_name") or me_json.get("username") or ""),
+            "avatar_url": _discord_avatar_url(uid, me_json.get("avatar")),
+            "cached_at": time.monotonic(),
+        }
+        sess_token, _exp = create_session_token(uid, secret)
+
+        resp = web.Response(status=302, headers={"Location": f"{fe}/dashboard"})
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            sess_token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=_is_secure_cookie(),
+            samesite="Lax",
+            path="/",
+        )
+        resp.del_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+        return resp
+
+    async def handle_auth_logout(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    # ── Authenticated User & Guild Routes ────────────────────────────────────
+
+    async def handle_me(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        uid = sess["uid"]
+        exp = sess["exp"]
+        bot = cog.bot
+
+        profile = user_profiles.get(uid)
+        bot_cached_user = bot.get_user(uid) if hasattr(bot, "get_user") else None
+        if bot_cached_user is not None:
+            username = str(getattr(bot_cached_user, "name", "") or "")
+            display_name = str(getattr(bot_cached_user, "display_name", username) or username)
+            da = getattr(bot_cached_user, "display_avatar", None)
+            avatar_url = str(da.url) if da and getattr(da, "url", None) else _discord_avatar_url(uid, None)
+        elif profile:
+            username = profile["username"]
+            display_name = profile["display_name"]
+            avatar_url = profile["avatar_url"]
+        else:
+            username = f"user-{uid}"
+            display_name = username
+            avatar_url = _discord_avatar_url(uid, None)
+
+        is_owner = await _is_bot_owner(bot, uid)
+        return web.json_response({
+            "id": str(uid),
+            "username": username,
+            "display_name": display_name,
+            "avatar_url": avatar_url,
+            "is_owner": is_owner,
+            "csrf_token": derive_csrf_token(uid, exp, _session_secret()),
+        })
+
+    async def handle_guilds(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        uid = sess["uid"]
+        bot = cog.bot
+
+        managed: List[Dict[str, Any]] = []
+        for g in list(getattr(bot, "guilds", []) or []):
+            if await _get_managed_guild(bot, uid, int(g.id)) is not None:
+                managed.append({
+                    "id": str(g.id),
+                    "name": str(g.name),
+                    "icon_url": _guild_icon_url(g),
+                    "member_count": int(getattr(g, "member_count", 0) or 0),
+                })
+
+        managed.sort(key=lambda item: item["name"].lower())
+        return web.json_response({"guilds": managed})
+
+    async def handle_get_guild_settings(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        uid = sess["uid"]
+        try:
+            guild_id = int(request.match_info["guild_id"])
+        except ValueError:
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+
+        guild = await _get_managed_guild(cog.bot, uid, guild_id)
+        if guild is None:
+            return web.json_response(
+                {"error": "You need the Manage Server permission in this server."},
+                status=403,
+            )
+
+        sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
+        if sc is None or not hasattr(sc, "config_manager"):
+            return web.json_response({"error": "SabbyCore cog is not currently loaded."}, status=503)
+
+        cm = sc.config_manager
+        raw_guild_cfg = await cm.config.guild(guild).all()
+        effective_cfg = await cm.get_effective_settings(guild_id=guild_id)
+
+        values = {k: raw_guild_cfg.get(k) for k in EDITABLE_GUILD_KEYS}
+        effective = {k: effective_cfg.get(k) for k in EDITABLE_GUILD_KEYS}
+
+        channels = [
+            {"id": str(c.id), "name": str(c.name)}
+            for c in sorted(getattr(guild, "text_channels", []) or [], key=lambda ch: getattr(ch, "position", 0))
+        ]
+        roles = [
+            {"id": str(r.id), "name": str(r.name)}
+            for r in sorted(getattr(guild, "roles", []) or [], key=lambda rl: -getattr(rl, "position", 0))
+            if not getattr(r, "is_default", lambda: False)() and str(getattr(r, "name", "")) != "@everyone"
+        ]
+
+        return web.json_response({
+            "guild": {
+                "id": str(guild.id),
+                "name": str(guild.name),
+                "icon_url": _guild_icon_url(guild),
+                "member_count": int(getattr(guild, "member_count", 0) or 0),
+            },
+            "editable_keys": list(EDITABLE_GUILD_KEYS.keys()),
+            "values": values,
+            "effective_values": effective,
+            "schema": serialize_schema(),
+            "channels": channels,
+            "roles": roles,
+        })
+
+    async def handle_patch_guild_settings(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"write:{sess['uid']}", capacity=30.0, refill_per_sec=0.5)
+
+        try:
+            guild_id = int(request.match_info["guild_id"])
+        except ValueError:
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+
+        guild = await _get_managed_guild(cog.bot, sess["uid"], guild_id)
+        if guild is None:
+            return web.json_response(
+                {"error": "You need the Manage Server permission in this server."},
+                status=403,
+            )
+
+        sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
+        if sc is None or not hasattr(sc, "config_manager"):
+            return web.json_response({"error": "SabbyCore cog is not currently loaded."}, status=503)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Request body must be valid JSON."}, status=400)
+
+        try:
+            validated = validate_guild_settings_patch(body, guild)
+        except ValidationError as verr:
+            return web.json_response({"error": str(verr)}, status=400)
+
+        guild_group = sc.config_manager.config.guild(guild)
+        for key, val in validated.items():
+            await guild_group.set_raw(key, value=val)
+
+        updated_raw = await guild_group.all()
+        effective_cfg = await sc.config_manager.get_effective_settings(guild_id=guild_id)
+        log.info("[SabbyWeb] User %s updated guild %s settings: %s", sess["uid"], guild_id, sorted(validated.keys()))
+
+        return web.json_response({
+            "ok": True,
+            "updated": sorted(validated.keys()),
+            "values": {k: updated_raw.get(k) for k in EDITABLE_GUILD_KEYS},
+            "effective_values": {k: effective_cfg.get(k) for k in EDITABLE_GUILD_KEYS},
+        })
+
+    async def handle_guild_logging(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        try:
+            guild_id = int(request.match_info["guild_id"])
+        except ValueError:
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+
+        guild = await _get_managed_guild(cog.bot, sess["uid"], guild_id)
+        if guild is None:
+            return web.json_response(
+                {"error": "You need the Manage Server permission in this server."},
+                status=403,
+            )
+
+        def _fmt_channel(cid: Any) -> Optional[Dict[str, str]]:
+            if not cid:
+                return None
+            try:
+                ch = guild.get_channel(int(cid)) if hasattr(guild, "get_channel") else None
+                return {"id": str(int(cid)), "name": str(ch.name) if ch else f"#{cid}"}
+            except Exception:
+                return None
+
+        sources: List[Dict[str, Any]] = []
+
+        # Red core modlog
+        try:
+            from redbot.core import modlog as red_modlog
+
+            ml_ch = await red_modlog.get_modlog_channel(guild)
+            sources.append({
+                "source": "Red ModLog",
+                "channel": {"id": str(ml_ch.id), "name": str(ml_ch.name)} if ml_ch else None,
+                "events": ["mod cases"],
+            })
+        except Exception:
+            pass
+
+        # Third-party logging cogs (read-only)
+        for cog_name in ("ExtendedModLog", "GuildLog", "ImageLog"):
+            lcog = cog.bot.get_cog(cog_name) if hasattr(cog.bot, "get_cog") else None
+            if lcog is None or not hasattr(lcog, "config"):
+                continue
+            try:
+                gdata = await lcog.config.guild(guild).all()
+                if cog_name == "ExtendedModLog":
+                    events_summary = []
+                    for ev_name, ev_cfg in gdata.items():
+                        if isinstance(ev_cfg, dict) and ev_cfg.get("enabled"):
+                            events_summary.append({
+                                "event": str(ev_name),
+                                "channel": _fmt_channel(ev_cfg.get("channel")),
+                            })
+                    sources.append({
+                        "source": "ExtendedModLog",
+                        "channel": None,
+                        "events": events_summary,
+                    })
+                else:
+                    sources.append({
+                        "source": cog_name,
+                        "channel": _fmt_channel(gdata.get("channel")),
+                        "events": [],
+                    })
+            except Exception as exc:
+                log.debug("Could not read %s logging summary: %s", cog_name, exc)
+
+        return web.json_response({
+            "guild_id": str(guild_id),
+            "read_only": True,
+            "sources": sources,
+        })
+
+    # ── Owner-Only Routes ────────────────────────────────────────────────────
+
+    async def _require_owner(request: web.Request) -> Dict[str, int]:
+        sess = _require_session(request)
+        if not await _is_bot_owner(cog.bot, sess["uid"]):
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "Owner permissions required."}),
+                content_type="application/json",
+            )
+        return sess
+
+    async def handle_owner_ai(request: web.Request) -> web.Response:
+        await _require_owner(request)
+        sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
+        if sc is None or not hasattr(sc, "config_manager"):
+            return web.json_response({"loaded": False, "error": "SabbyCore cog is not loaded."})
+
+        cm = sc.config_manager
+        api_cfg = await cm.get_api_settings()
+        mod_cfg = await cm.get_model_settings()
+        backups = await cm.get_backup_models()
+        rt = _inspect_sabbycore_runtime_caches()
+
+        return web.json_response({
+            "loaded": True,
+            "endpoint_host": _safe_endpoint_host(api_cfg.get("endpoint")),
+            "primary_model": mod_cfg.get("model"),
+            "backup_models": list(backups or []),
+            "streaming": bool(mod_cfg.get("streaming", False)),
+            "active_fallback": rt["active_fallback"],
+            "cooldowns": rt["cooldowns"],
+            "discovered_models": rt["discovered_models"],
+            "models_cache_expires_in": rt["models_cache_expires_in"],
+        })
+
+    async def handle_owner_cogs(request: web.Request) -> web.Response:
+        await _require_owner(request)
+        cogs_map = getattr(cog.bot, "cogs", {}) or {}
+        items = []
+        for cname, cobj in sorted(cogs_map.items(), key=lambda kv: kv[0].lower()):
+            cmd_list = cobj.get_commands() if hasattr(cobj, "get_commands") else []
+            items.append({
+                "name": str(cname),
+                "command_count": len(list(cmd_list or [])),
+                "reloadable": str(cname).lower() != "sabbyweb",
+            })
+        return web.json_response({"total": len(items), "cogs": items})
+
+    async def handle_owner_cog_reload(request: web.Request) -> web.Response:
+        sess = await _require_owner(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"reload:{sess['uid']}", capacity=15.0, refill_per_sec=0.25)
+
+        raw_name = request.match_info["name"].strip()
+        if not raw_name or len(raw_name) > 64 or not all(ch.isalnum() or ch in ("_", "-") for ch in raw_name):
+            return web.json_response({"error": "Invalid cog name."}, status=400)
+        if raw_name.lower() == "sabbyweb":
+            return web.json_response(
+                {"error": "Reload sabbyweb from Discord so the HTTP server restarts cleanly."},
+                status=400,
+            )
+
+        pkg_name = raw_name.lower()
+        core_cog = cog.bot.get_cog("Core") if hasattr(cog.bot, "get_cog") else None
+        if core_cog is not None and hasattr(core_cog, "_reload"):
+            try:
+                result = await core_cog._reload([pkg_name])
+                # Invalidate public command cache after reload
+                commands_cache["expires"] = 0.0
+                return web.json_response({
+                    "ok": len(result.get("loaded_packages", [])) > 0 and not result.get("failed_packages"),
+                    "cog": raw_name,
+                    "loaded": list(result.get("loaded_packages", [])),
+                    "failed": list(result.get("failed_packages", [])),
+                    "not_found": list(result.get("not_found_packages", [])),
+                })
+            except Exception as exc:
+                log.error("[SabbyWeb] Failed reloading cog %s: %s", raw_name, exc, exc_info=True)
+                return web.json_response({"ok": False, "cog": raw_name, "error": str(exc)}, status=500)
+
+        # Fallback for unit tests / non-Red mock bots
+        reload_fn = getattr(cog.bot, "reload_extension", None)
+        if callable(reload_fn):
+            try:
+                res = reload_fn(pkg_name)
+                if asyncio.iscoroutine(res):
+                    await res
+                commands_cache["expires"] = 0.0
+                return web.json_response({"ok": True, "cog": raw_name, "loaded": [pkg_name], "failed": [], "not_found": []})
+            except Exception as exc:
+                return web.json_response({"ok": False, "cog": raw_name, "error": str(exc)}, status=500)
+
+        return web.json_response({"error": "Cog reload handler unavailable."}, status=503)
+
+    async def handle_owner_logs_stream(request: web.Request) -> web.StreamResponse:
+        await _require_owner(request)
+        log_path = str(getattr(cog, "log_path", "/home/sablinova/.local/state/redlogs/Sablinova.log"))
+        follow = request.query.get("follow", "1") != "0"
+
+        resp = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+
+        async def _send_line(raw: str) -> None:
+            safe = redact_log_line(raw.rstrip("\r\n"))
+            payload = json.dumps({"line": safe}, ensure_ascii=False)
+            await resp.write(f"data: {payload}\n\n".encode("utf-8"))
+
+        if not os.path.exists(log_path):
+            await _send_line(f"[sabbyweb] Log file not found at {log_path}")
+            await resp.write_eof()
+            return resp
+
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                # Read up to last 48 KB for initial tail (~80-150 lines)
+                start_pos = max(0, size - 49152)
+                fh.seek(start_pos)
+                chunk = fh.read()
+                lines = chunk.splitlines()
+                if start_pos > 0 and lines:
+                    lines = lines[1:]  # drop partial leading line
+                for line in lines[-80:]:
+                    await _send_line(line)
+
+                if not follow:
+                    await resp.write_eof()
+                    return resp
+
+                pos = fh.tell()
+                last_ping = time.monotonic()
+
+            while True:
+                await asyncio.sleep(0.5)
+                if not os.path.exists(log_path):
+                    continue
+                st_size = os.path.getsize(log_path)
+                if st_size < pos:
+                    pos = 0  # log rotated
+                if st_size > pos:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(pos)
+                        new_data = fh.read()
+                        pos = fh.tell()
+                    for line in new_data.splitlines():
+                        await _send_line(line)
+                elif (time.monotonic() - last_ping) >= 15.0:
+                    await resp.write(b": keepalive\n\n")
+                    last_ping = time.monotonic()
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        return resp
+
+    app = web.Application(middlewares=[cors_and_errors_middleware])
+    app.router.add_get("/public/status", handle_public_status)
+    app.router.add_get("/public/commands", handle_public_commands)
+    app.router.add_get("/auth/login", handle_auth_login)
+    app.router.add_get("/auth/callback", handle_auth_callback)
+    app.router.add_post("/auth/logout", handle_auth_logout)
+    app.router.add_get("/me", handle_me)
+    app.router.add_get("/guilds", handle_guilds)
+    app.router.add_get("/guilds/{guild_id}/settings", handle_get_guild_settings)
+    app.router.add_patch("/guilds/{guild_id}/settings", handle_patch_guild_settings)
+    app.router.add_get("/guilds/{guild_id}/logging", handle_guild_logging)
+    app.router.add_get("/owner/ai", handle_owner_ai)
+    app.router.add_get("/owner/cogs", handle_owner_cogs)
+    app.router.add_post("/owner/cogs/{name}/reload", handle_owner_cog_reload)
+    app.router.add_get("/owner/logs/stream", handle_owner_logs_stream)
+    return app

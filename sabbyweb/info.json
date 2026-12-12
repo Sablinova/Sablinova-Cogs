@@ -1,0 +1,12 @@
+{
+    "author": ["Sablinova"],
+    "install_msg": "SabbyWeb loaded. Configure Discord OAuth via DM with `[p]sabbyweb oauth secret <secret>` and route api.project.sablinova.com to http://127.0.0.1:8765.",
+    "name": "SabbyWeb",
+    "short": "Web portal and dashboard API for project.sablinova.com.",
+    "description": "Serves the HTTP/SSE API for the Project Sablinova web portal, public command browser, live status, per-guild SabbyCore settings, and owner controls.",
+    "tags": ["web", "dashboard", "api", "sabbycore"],
+    "requirements": [],
+    "hidden": true,
+    "min_bot_version": "3.5.0",
+    "end_user_data_statement": "Stores only owner-configured OAuth credentials and an HMAC session signing key. User Discord OAuth access tokens are discarded immediately after verifying identity."
+}
