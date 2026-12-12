@@ -33,7 +33,7 @@ class SabbyWeb(commands.Cog):
             host="127.0.0.1",
             port=8765,
             frontend_origin="https://project.sablinova.com",
-            oauth_redirect_uri="https://api.project.sablinova.com/auth/callback",
+            oauth_redirect_uri="https://project.sablinova.com/api/auth/callback",
             oauth_client_id=None,
             oauth_client_secret=None,
             session_secret=None,
@@ -48,7 +48,7 @@ class SabbyWeb(commands.Cog):
 
         # In-memory cached runtime settings (synced from Config in cog_load / commands)
         self.frontend_origin: str = "https://project.sablinova.com"
-        self.oauth_redirect_uri: str = "https://api.project.sablinova.com/auth/callback"
+        self.oauth_redirect_uri: str = "https://project.sablinova.com/api/auth/callback"
         self.oauth_client_id: Optional[str] = None
         self.oauth_client_secret: Optional[str] = None
         self.session_secret: str = ""
@@ -64,7 +64,11 @@ class SabbyWeb(commands.Cog):
             g["session_secret"] = new_secret
 
         self.frontend_origin = str(g.get("frontend_origin") or "https://project.sablinova.com").rstrip("/")
-        self.oauth_redirect_uri = str(g.get("oauth_redirect_uri") or "https://api.project.sablinova.com/auth/callback")
+        saved_redirect = str(g.get("oauth_redirect_uri") or "")
+        if not saved_redirect or saved_redirect == "https://api.project.sablinova.com/auth/callback":
+            saved_redirect = "https://project.sablinova.com/api/auth/callback"
+            await self.config.oauth_redirect_uri.set(saved_redirect)
+        self.oauth_redirect_uri = saved_redirect
         self.oauth_client_id = g.get("oauth_client_id")
         self.oauth_client_secret = g.get("oauth_client_secret")
         self.session_secret = str(g["session_secret"])
