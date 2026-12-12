@@ -361,7 +361,7 @@ def build_app(cog: Any) -> web.Application:
         return str(getattr(cog, "session_secret", "") or "")
 
     def _oauth_redirect_uri() -> str:
-        return str(getattr(cog, "oauth_redirect_uri", "https://api.project.sablinova.com/auth/callback"))
+        return str(getattr(cog, "oauth_redirect_uri", "https://project.sablinova.com/api/auth/callback"))
 
     def _is_secure_cookie() -> bool:
         return _oauth_redirect_uri().lower().startswith("https://")
