@@ -6,7 +6,7 @@
     "install_msg": "DenuvoWatch installed. Set the notification channel with `[p]denuvowatch channel #channel`, then add games with `[p]dadd <name or AppID>`.",
     "author": ["DarKnight"],
     "required_cogs": {},
-    "requirements": ["requests", "aiohttp", "beautifulsoup4"],
+    "requirements": ["requests", "aiohttp"],
     "tags": ["steam", "denuvo", "tracker", "notifications", "gaming"],
     "min_bot_version": "3.5.0",
     "hidden": false,
