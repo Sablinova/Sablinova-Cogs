@@ -86,10 +86,36 @@ class FakeSabbyCoreCog:
 
 
 def _make_guild(gid: int, name: str, admin_uid: int, regular_uid: int):
-    role_mod = SimpleNamespace(id=1294601384028672501, name="Mods", position=5, is_default=lambda: False)
+    role_mod = SimpleNamespace(
+        id=1294601384028672501,
+        name="Mods",
+        position=5,
+        color=SimpleNamespace(value=0x66B8FF),
+        managed=False,
+        mentionable=False,
+        is_default=lambda: False,
+    )
     role_ev = SimpleNamespace(id=1294601384028672500, name="@everyone", position=0, is_default=lambda: True)
-    ch_gen = SimpleNamespace(id=1294601384028672601, name="general", position=0)
-    ch_dbg = SimpleNamespace(id=1483085095995965483, name="bot-debug", position=1)
+    ch_gen = SimpleNamespace(
+        id=1294601384028672601,
+        name="general",
+        position=0,
+        category=SimpleNamespace(name="Lobby"),
+        permissions_for=lambda _m: SimpleNamespace(view_channel=True, send_messages=True, embed_links=True),
+        send=AsyncMock(return_value=SimpleNamespace(id=158888888888888888, jump_url="https://discord.com/channels/1/2/3")),
+    )
+    ch_dbg = SimpleNamespace(
+        id=1483085095995965483,
+        name="bot-debug",
+        position=1,
+        category=SimpleNamespace(name="Staff"),
+        permissions_for=lambda m: SimpleNamespace(
+            view_channel=int(getattr(m, "id", 0)) != admin_uid,
+            send_messages=int(getattr(m, "id", 0)) != admin_uid,
+            embed_links=int(getattr(m, "id", 0)) != admin_uid,
+        ),
+        send=AsyncMock(return_value=SimpleNamespace(id=158888888888888889, jump_url="https://discord.com/channels/1/2/4")),
+    )
 
     members = {
         admin_uid: SimpleNamespace(
@@ -102,15 +128,23 @@ def _make_guild(gid: int, name: str, admin_uid: int, regular_uid: int):
         ),
     }
 
+    role_map = {1294601384028672501: role_mod, 1294601384028672500: role_ev}
     guild = SimpleNamespace(
         id=gid,
         name=name,
         owner_id=999999,
         icon=None,
+        banner=None,
         member_count=128,
+        premium_tier=2,
+        premium_subscription_count=7,
         roles=[role_ev, role_mod],
         text_channels=[ch_gen, ch_dbg],
+        voice_channels=[],
+        categories=[],
+        members=list(members.values()),
         get_member=lambda uid: members.get(int(uid)),
+        get_role=lambda rid: role_map.get(int(rid)),
         get_channel=lambda cid: {1294601384028672601: ch_gen, 1483085095995965483: ch_dbg}.get(int(cid)),
     )
     return guild
@@ -420,3 +454,325 @@ def test_redact_log_line_unit():
     assert "abcdef1234567890xyz" not in clean
     assert "sk-1234567890abcdef" not in clean
     assert "cfut_123456789012" not in clean
+
+
+def _attach_cockpit_cogs(cog, guild):
+    """Attach realistic mock cogs matching Redbot cog config + RAM cache schemas."""
+    gid = guild.id
+
+    class AsyncValue:
+        def __init__(self, getter, setter):
+            self._get = getter
+            self._set = setter
+
+        async def __call__(self):
+            return self._get()
+
+        async def set(self, val):
+            self._set(val)
+
+    class ListContext:
+        def __init__(self, holder_getter):
+            self._get = holder_getter
+
+        async def __aenter__(self):
+            return self._get()
+
+        async def __aexit__(self, *args):
+            return False
+
+    def make_dict_config(initial: dict):
+        store = dict(initial)
+
+        class Cfg:
+            def guild(self, _g):
+                class G:
+                    async def all(self):
+                        return dict(store)
+
+                    async def set_raw(self, key, value=None):
+                        store[key] = value
+
+                    @property
+                    def auto_roles(self):
+                        return AsyncValue(
+                            lambda: store.setdefault("auto_roles", []),
+                            lambda v: store.__setitem__("auto_roles", v),
+                        )
+
+                    @property
+                    def selfroles(self):
+                        return AsyncValue(
+                            lambda: store.setdefault("selfroles", []),
+                            lambda v: store.__setitem__("selfroles", v),
+                        )
+
+                    def starboards(self):
+                        return ListContext(lambda: store.setdefault("starboards", {}))
+
+                    def trigger_list(self):
+                        return ListContext(lambda: store.setdefault("trigger_list", {}))
+
+                return G()
+
+            def role(self, r):
+                rstore = initial.setdefault("_role_flags", {}).setdefault(int(r.id), {"auto": False})
+
+                class R:
+                    @property
+                    def auto(self):
+                        return AsyncValue(
+                            lambda: rstore.get("auto", False),
+                            lambda v: rstore.__setitem__("auto", bool(v)),
+                        )
+
+                return R()
+
+        return Cfg(), store
+
+    eml_init = {
+        "message_edit": {"enabled": True, "channel": 1294601384028672601, "bots": False, "embed": True},
+        "message_delete": {"enabled": False, "channel": None, "bots": True, "embed": True},
+        "ignored_channels": [],
+        "ignored_users": [],
+        "ignored_mods": [],
+        "invite_links": False,
+    }
+    eml_cfg, eml_store = make_dict_config(eml_init)
+    eml = SimpleNamespace(config=eml_cfg, settings={gid: dict(eml_init)})
+
+    ilog_cfg, _ = make_dict_config({"channel": 0, "log_moderator_self_deletes": True})
+    ilog = SimpleNamespace(config=ilog_cfg, logchannels={gid: 0})
+
+    df_cfg, df_store = make_dict_config({"enabled": False, "notify_channel": 0, "invite_filter_action": "none"})
+    df = SimpleNamespace(config=df_cfg)
+
+    hp_cfg, hp_store = make_dict_config({"enabled": False, "action": None, "honeypot_channel": None, "logs_channel": None})
+    hp = SimpleNamespace(config=hp_cfg)
+
+    us_cfg, _ = make_dict_config({"autoscan_enabled": False, "log_channel": None, "punishment": "delete", "punishment_duration": 60})
+    us = SimpleNamespace(config=us_cfg)
+
+    lf_cfg, lf_store = make_dict_config({"enabled": False, "enabled_channels": [], "disabled_channels": [], "disabled_links": ["vxtwitter"]})
+    lf = SimpleNamespace(config=lf_cfg, enabled_guilds=[], enabled_channels={gid: set()}, disabled_channels={gid: set()}, disabled_links={gid: ["vxtwitter"]})
+
+    sn_cfg, _ = make_dict_config({"enabled": True, "ignored_channels": [], "ignored_roles": []})
+    sn = SimpleNamespace(config=sn_cfg, _disabled_guilds=set(), _ignored_channels=set(), _ignored_roles=set())
+
+    dl_cfg, _ = make_dict_config({"enabled": True, "max_duration": 600, "cooldown": 30, "delete_command": True, "anondrop_enabled": True, "allowed_channels": []})
+    dl = SimpleNamespace(config=dl_cfg)
+
+    sb_entry = SimpleNamespace(
+        name="starboard",
+        enabled=True,
+        channel=1294601384028672601,
+        emoji="⭐",
+        threshold=3,
+        selfstar=False,
+        autostar=False,
+        starred_messages=12,
+        stars_added=40,
+    )
+
+    async def _sb_to_json():
+        return {"name": sb_entry.name, "enabled": sb_entry.enabled, "channel": sb_entry.channel, "threshold": sb_entry.threshold}
+
+    sb_entry.to_json = _sb_to_json
+    sb_cfg, sb_store = make_dict_config({"starboards": {"starboard": {"name": "starboard"}}})
+    sb = SimpleNamespace(config=sb_cfg, starboards={gid: {"starboard": sb_entry}})
+
+    rt_cfg, rt_store = make_dict_config({"auto_roles": []})
+    rt = SimpleNamespace(config=rt_cfg, settings={gid: {"auto_roles": []}})
+
+    adm_cfg, adm_store = make_dict_config({"selfroles": []})
+    adm = SimpleNamespace(config=adm_cfg)
+
+    tag_cache = {gid: {}}
+
+    class FakeTag:
+        def __init__(self, tcog, name, tagscript, *, guild_id, author_id):
+            self.cog = tcog
+            self.name = name
+            self.tagscript = tagscript
+            self.guild_id = guild_id
+            self.author_id = author_id
+            self.aliases = []
+            self.uses = 0
+
+        async def initialize(self):
+            tag_cache[self.guild_id][self.name] = self
+
+        async def delete(self):
+            tag_cache[self.guild_id].pop(self.name, None)
+
+    tags = SimpleNamespace(guild_tag_cache=tag_cache, tag_class=FakeTag)
+
+    trig = SimpleNamespace(
+        name="hello",
+        enabled=True,
+        _raw_regex=r"^hi$",
+        response_type=["text"],
+        count=4,
+        check_edits=False,
+        ignore_commands=True,
+    )
+    trig.enable = lambda: setattr(trig, "enabled", True)
+    trig.disable = lambda: setattr(trig, "enabled", False)
+
+    async def _trig_json():
+        return {"name": trig.name, "enabled": trig.enabled}
+
+    trig.to_json = _trig_json
+    retrig_cfg, retrig_store = make_dict_config({"trigger_list": {"hello": {"name": "hello", "enabled": True}}})
+    retrig = SimpleNamespace(config=retrig_cfg, triggers={gid: {"hello": trig}})
+
+    cog.bot.cogs.update({
+        "ExtendedModLog": eml,
+        "ImageLog": ilog,
+        "Defender": df,
+        "SabHoneypot": hp,
+        "URLScan": us,
+        "LinkFixer": lf,
+        "SabbySnipe": sn,
+        "SabDownloader": dl,
+        "Starboard": sb,
+        "RoleTools": rt,
+        "Admin": adm,
+        "Tags": tags,
+        "ReTrigger": retrig,
+    })
+    return {
+        "eml": eml, "eml_store": eml_store,
+        "ilog": ilog, "df_store": df_store, "hp_store": hp_store,
+        "lf": lf, "sn": sn, "sb": sb, "sb_store": sb_store,
+        "rt": rt, "rt_store": rt_store, "adm_store": adm_store,
+        "tags": tags, "retrig": retrig, "retrig_store": retrig_store,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cockpit_overview_logging_moderation_community_and_embeds(tmp_path):
+    cog, _own, admin_uid, regular_uid, guild, _stores = _make_mock_cog(tmp_path)
+    refs = _attach_cockpit_cogs(cog, guild)
+    app = build_app(cog)
+    async with TestClient(TestServer(app)) as client:
+        adm_cookies, adm_headers = _auth_headers_and_cookies(admin_uid)
+        reg_cookies, reg_headers = _auth_headers_and_cookies(regular_uid)
+
+        # Unprivileged user blocked from all new endpoints
+        assert (await client.get(f"/guilds/{guild.id}/overview", cookies=reg_cookies)).status == 403
+        assert (await client.patch(f"/guilds/{guild.id}/logging", cookies=reg_cookies, headers=reg_headers, json={})).status == 403
+        assert (await client.post(f"/guilds/{guild.id}/embeds/send", cookies=reg_cookies, headers=reg_headers, json={"channel_id": "1294601384028672601", "content": "hi"})).status == 403
+
+        # Overview returns colored roles, categories, and live module counts
+        r_ov = await client.get(f"/guilds/{guild.id}/overview", cookies=adm_cookies)
+        assert r_ov.status == 200
+        ov = await r_ov.json()
+        assert ov["roles"][0]["color"] == "#66b8ff"
+        assert ov["channels"][0]["category"] == "Lobby"
+        assert ov["modules"]["logging"]["enabled_events"] == 1
+        assert ov["modules"]["starboard"]["count"] == 1
+
+        # Logging PATCH updates ExtendedModLog Config + RAM cache + ImageLog RAM cache
+        r_log = await client.patch(
+            f"/guilds/{guild.id}/logging",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "imagelog": {"channel": "1294601384028672601", "log_moderator_self_deletes": False},
+                "extendedmodlog": {
+                    "events": {"message_delete": {"enabled": True, "channel": "1294601384028672601", "bots": False}},
+                    "ignored_channels": ["1483085095995965483"],
+                },
+            },
+        )
+        assert r_log.status == 200
+        assert refs["ilog"].logchannels[guild.id] == 1294601384028672601
+        assert refs["eml"].settings[guild.id]["message_delete"]["enabled"] is True
+        assert refs["eml_store"]["ignored_channels"] == [1483085095995965483]
+
+        # Moderation PATCH updates Defender & SabHoneypot and validates bad enums
+        r_bad_mod = await client.patch(
+            f"/guilds/{guild.id}/moderation",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"defender": {"invite_filter_action": "nuke_server"}},
+        )
+        assert r_bad_mod.status == 400
+        r_mod = await client.patch(
+            f"/guilds/{guild.id}/moderation",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "defender": {"enabled": True, "invite_filter_action": "timeout"},
+                "sabhoneypot": {"enabled": True, "action": "ban", "honeypot_channel": "1294601384028672601"},
+            },
+        )
+        assert r_mod.status == 200
+        assert refs["df_store"]["enabled"] is True
+        assert refs["hp_store"]["action"] == "ban"
+
+        # Community PATCH updates LinkFixer, SabbySnipe, Starboard, AutoRoles, Tags & ReTrigger RAM caches
+        r_com = await client.patch(
+            f"/guilds/{guild.id}/community",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "linkfixer": {"enabled": True, "enabled_channels": ["1294601384028672601"]},
+                "sabbysnipe": {"enabled": False, "ignored_channels": ["1483085095995965483"]},
+                "starboard_updates": [{"name": "starboard", "threshold": 5, "selfstar": True}],
+                "roles_config": {"auto_roles": ["1294601384028672501"], "selfroles": ["1294601384028672501"]},
+                "tag_create": {"name": "rules", "tagscript": "Be respectful."},
+                "trigger_toggles": {"hello": False},
+            },
+        )
+        assert r_com.status == 200
+        com_json = await r_com.json()
+        assert guild.id in refs["lf"].enabled_guilds
+        assert 1294601384028672601 in refs["lf"].enabled_channels[guild.id]
+        assert guild.id in refs["sn"]._disabled_guilds
+        assert 1483085095995965483 in refs["sn"]._ignored_channels
+        assert refs["sb"].starboards[guild.id]["starboard"].threshold == 5
+        assert refs["rt"].settings[guild.id]["auto_roles"] == [1294601384028672501]
+        assert refs["adm_store"]["selfroles"] == [1294601384028672501]
+        assert "rules" in refs["tags"].guild_tag_cache[guild.id]
+        assert refs["retrig"].triggers[guild.id]["hello"].enabled is False
+        assert any(t["name"] == "rules" for t in com_json["tags"]["items"])
+
+        # Embed Sender enforces channel permissions AND https:// URLs
+        r_perm_denied = await client.post(
+            f"/guilds/{guild.id}/embeds/send",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"channel_id": "1483085095995965483", "content": "Secret post"},
+        )
+        assert r_perm_denied.status == 403
+
+        r_bad_url = await client.post(
+            f"/guilds/{guild.id}/embeds/send",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"channel_id": "1294601384028672601", "embed": {"title": "Hi", "image_url": "http://insecure.example/x.png"}},
+        )
+        assert r_bad_url.status == 400
+
+        r_send = await client.post(
+            f"/guilds/{guild.id}/embeds/send",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "channel_id": "1294601384028672601",
+                "content": "Update live",
+                "embed": {
+                    "title": "Maintenance Notice",
+                    "description": "Everything is synced.",
+                    "color": "#66b8ff",
+                    "image_url": "https://project.sablinova.com/banner.png",
+                    "fields": [{"name": "Status", "value": "Online", "inline": True}],
+                },
+            },
+        )
+        assert r_send.status == 200
+        send_json = await r_send.json()
+        assert send_json["ok"] is True
+        guild.get_channel(1294601384028672601).send.assert_awaited_once()
