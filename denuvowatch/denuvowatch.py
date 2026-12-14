@@ -10,10 +10,11 @@ import requests
 import json
 import aiohttp
 import time
-from bs4 import BeautifulSoup
 from discord.ext import tasks
 from redbot.core import Config, commands
 from redbot.core.bot import Red
+import threading
+
 
 # ─── Static config ─────────────────────────────────────────────────────────
 MAX_GAMES = 100
@@ -59,6 +60,8 @@ SUBDLC_APPIDS = {
 
 OSLIST_FILTER = ["windows"]
 
+_tls = threading.local()
+
 
 # ─── Steam helpers ─────────────────────────────────────────────────────────
 def format_size(size_bytes: int) -> str:
@@ -82,6 +85,13 @@ def exact_release_ts(info: dict) -> Optional[int]:
     if ts and info.get("release_precision") in EXACT_RELEASE_PRECISIONS:
         return int(ts)
     return None
+
+def _http():
+    s = getattr(_tls, "s", None)
+    if s is None:
+        s = _tls.s = requests.Session()
+        s.headers.update(HEADERS)
+    return s
 
 
 # Steam's placeholder texts when no real date is known; not worth storing.
@@ -120,7 +130,7 @@ def release_display(snapshot: dict) -> Optional[str]:
 
 def fetch_app_details(appid: int) -> dict:
     try:
-        r = requests.get(
+        r = _http().get(
             "https://store.steampowered.com/api/appdetails",
             params={"appids": appid, "cc": "us", "l": "en"},
             headers=HEADERS, timeout=10
@@ -154,7 +164,7 @@ def fetch_release_info(appid: int) -> dict:
             "context": {"language": "english", "country_code": "US"},
             "data_request": {"include_release": True},
         })
-        r = requests.get(
+        r = _http().get(
             "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/",
             params={"input_json": input_json},
             headers=HEADERS, timeout=10,
@@ -184,7 +194,7 @@ def fetch_advance_access(appid: int) -> Optional[int]:
             "context": {"language": "english", "country_code": "US"},
             "data_request": {"include_release": True, "include_all_purchase_options": True},
         })
-        r = requests.get(
+        r = _http().get(
             "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/",
             params={"input_json": input_json},
             headers=HEADERS, timeout=10,
@@ -229,7 +239,7 @@ def fetch_advance_access(appid: int) -> Optional[int]:
 def fetch_build_id_only(appid: int) -> tuple:
     """Fetch only build ID and timestamp for regular check cycles."""
     try:
-        r = requests.get(
+        r = _http().get(
             f"https://api.steamcmd.net/v1/info/{appid}",
             headers=HEADERS, timeout=10
         )
@@ -250,7 +260,7 @@ def fetch_build_id_only(appid: int) -> tuple:
 
 def fetch_build_id(appid: int) -> tuple:
     try:
-        r = requests.get(
+        r = _http().get(
             f"https://api.steamcmd.net/v1/info/{appid}",
             headers=HEADERS, timeout=10
         )
@@ -310,7 +320,7 @@ def fetch_build_id(appid: int) -> tuple:
         # Fetch and merge sub-DLC depots
         for dlc_appid in SUBDLC_APPIDS.get(str(appid), []):
             try:
-                r2 = requests.get(
+                r2 = _http().get(
                     f"https://api.steamcmd.net/v1/info/{dlc_appid}",
                     headers=HEADERS, timeout=10
                 )
@@ -351,7 +361,7 @@ def fetch_build_id(appid: int) -> tuple:
 
 def get_dlc_appids_from_steamcmd(appid: int) -> list:
     try:
-        r = requests.get(
+        r = _http().get(
             f"https://api.steamcmd.net/v1/info/{appid}",
             headers=HEADERS, timeout=10
         )
@@ -365,35 +375,30 @@ def get_dlc_appids_from_steamcmd(appid: int) -> list:
     except Exception:
         return []
 
-def _is_valid_app_page(appid: int, soup: BeautifulSoup, final_url: str) -> bool:
-    """Detects Steam maintenance/interstitial/redirect pages so they don't get
-    misread as a real 'no denuvo' result."""
-    if f"/app/{appid}" not in final_url:
-        return False
-    if not soup.select_one("div.apphub_AppName"):
-        return False
-    return True
-
-
 def check_denuvo_api(data: dict) -> bool:
     return "denuvo" in data.get("drm_notice", "").lower()
+
+
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
 
 
 def check_denuvo_scrape(appid: int) -> Optional[bool]:
     """Returns True/False if the scrape succeeded, None if the page load failed
     or looked like a maintenance/interstitial page rather than a real app page."""
     try:
-        r = requests.get(
+        r = _http().get(
             f"https://store.steampowered.com/app/{appid}/",
             headers=HEADERS,
             cookies={"birthtime": "0", "mature_content": "1"},
-            timeout=10
+            timeout=(3, 8),
         )
         r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        if not _is_valid_app_page(appid, soup, str(r.url)):
+        text = r.text
+        # Same validity check as before: right page, and it's a real app page.
+        if f"/app/{appid}" not in str(r.url) or "apphub_AppName" not in text:
             return None
-        return "denuvo" in soup.get_text().lower()
+        text = _SCRIPT_STYLE_RE.sub("", text)
+        return "denuvo" in text.lower()
     except Exception:
         return None
 
@@ -406,7 +411,7 @@ def has_denuvo(appid: int, data: dict) -> bool:
 
 def search_steam(query: str) -> list:
     try:
-        r = requests.get(
+        r = _http().get(
             "https://store.steampowered.com/api/storesearch/",
             params={"term": query, "cc": "us", "l": "en"},
             headers=HEADERS, timeout=10
@@ -1162,18 +1167,16 @@ class DenuvoWatch(commands.Cog):
 
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Checking {len(target_ids)} games…")
 
-            async def check_single(appid_str, old):
-                await asyncio.sleep(0.5)
-                appid = int(appid_str)
-                new = await self._run_in_pool(get_game_snapshot, appid)
-                if new is None:
-                    return appid_str, None
+            async def check_single(i, appid_str):
+                await asyncio.sleep(i * 0.05)
+                new = await self._run_in_pool(get_game_snapshot, int(appid_str))
                 return appid_str, new
 
-            results = await asyncio.gather(*[
-                check_single(appid_str, games[appid_str])
-                for appid_str in target_ids
-            ])
+            raw = await asyncio.gather(
+                *[check_single(i, a) for i, a in enumerate(target_ids)],
+                return_exceptions=True,
+            )
+            results = [r for r in raw if isinstance(r, tuple)]
             changed_appids = set()
 
             for appid_str, new in results:
@@ -1470,7 +1473,7 @@ class DenuvoWatch(commands.Cog):
         depot_sizes = {}
         try:
             r = await self._run_in_pool(
-                requests.get,
+                _http().get,
                 f"https://api.steamcmd.net/v1/info/{dlc_appid}",
                 headers=HEADERS,
                 timeout=10,
