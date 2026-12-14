@@ -41,6 +41,18 @@ from .settings_schema import (
     serialize_settings_values,
     validate_guild_settings_patch,
 )
+from .guild_modules import (
+    ChannelPermissionError,
+    build_guild_overview,
+    get_guild_community_state,
+    get_guild_logging_state,
+    get_guild_moderation_state,
+    patch_guild_community_state,
+    patch_guild_logging_state,
+    patch_guild_moderation_state,
+    send_guild_embed_message,
+    serialize_guild_directory,
+)
 
 log = logging.getLogger("red.sablinova.sabbyweb.api")
 
@@ -861,20 +873,39 @@ def build_app(cog: Any) -> web.Application:
         managed.sort(key=lambda item: item["name"].lower())
         return web.json_response({"guilds": managed})
 
-    async def handle_get_guild_settings(request: web.Request) -> web.Response:
+    async def _require_guild_access(request: web.Request, *, write: bool = False) -> Tuple[Dict[str, int], Any]:
         sess = _require_session(request)
-        uid = sess["uid"]
+        if write:
+            _require_csrf_and_origin(request, sess)
+            _enforce_rate_limit(request, f"write:{sess['uid']}", capacity=30.0, refill_per_sec=0.5)
         try:
             guild_id = int(request.match_info["guild_id"])
-        except ValueError:
-            return web.json_response({"error": "Invalid guild ID."}, status=400)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "Invalid guild ID."}),
+                content_type="application/json",
+            ) from exc
 
-        guild = await _get_managed_guild(cog.bot, uid, guild_id)
+        guild = await _get_managed_guild(cog.bot, sess["uid"], guild_id)
         if guild is None:
-            return web.json_response(
-                {"error": "You need the Manage Server permission in this server."},
-                status=403,
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "You need the Manage Server permission in this server."}),
+                content_type="application/json",
             )
+        return sess, guild
+
+    async def _read_json_body(request: web.Request) -> Any:
+        try:
+            return await request.json()
+        except Exception as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "Request body must be valid JSON."}),
+                content_type="application/json",
+            ) from exc
+
+    async def handle_get_guild_settings(request: web.Request) -> web.Response:
+        _sess, guild = await _require_guild_access(request, write=False)
+        guild_id = int(guild.id)
 
         sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
         if sc is None or not hasattr(sc, "config_manager"):
@@ -886,16 +917,7 @@ def build_app(cog: Any) -> web.Application:
 
         values = serialize_settings_values(raw_guild_cfg)
         effective = serialize_settings_values(effective_cfg)
-
-        channels = [
-            {"id": str(c.id), "name": str(c.name)}
-            for c in sorted(getattr(guild, "text_channels", []) or [], key=lambda ch: getattr(ch, "position", 0))
-        ]
-        roles = [
-            {"id": str(r.id), "name": str(r.name)}
-            for r in sorted(getattr(guild, "roles", []) or [], key=lambda rl: -getattr(rl, "position", 0))
-            if not getattr(r, "is_default", lambda: False)() and str(getattr(r, "name", "")) != "@everyone"
-        ]
+        directory = serialize_guild_directory(guild)
 
         return web.json_response({
             "guild": {
@@ -908,35 +930,19 @@ def build_app(cog: Any) -> web.Application:
             "values": values,
             "effective_values": effective,
             "schema": serialize_schema(),
-            "channels": channels,
-            "roles": roles,
+            "channels": directory["channels"],
+            "roles": directory["roles"],
         })
 
     async def handle_patch_guild_settings(request: web.Request) -> web.Response:
-        sess = _require_session(request)
-        _require_csrf_and_origin(request, sess)
-        _enforce_rate_limit(request, f"write:{sess['uid']}", capacity=30.0, refill_per_sec=0.5)
-
-        try:
-            guild_id = int(request.match_info["guild_id"])
-        except ValueError:
-            return web.json_response({"error": "Invalid guild ID."}, status=400)
-
-        guild = await _get_managed_guild(cog.bot, sess["uid"], guild_id)
-        if guild is None:
-            return web.json_response(
-                {"error": "You need the Manage Server permission in this server."},
-                status=403,
-            )
+        sess, guild = await _require_guild_access(request, write=True)
+        guild_id = int(guild.id)
 
         sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
         if sc is None or not hasattr(sc, "config_manager"):
             return web.json_response({"error": "SabbyCore cog is not currently loaded."}, status=503)
 
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"error": "Request body must be valid JSON."}, status=400)
+        body = await _read_json_body(request)
 
         try:
             validated = validate_guild_settings_patch(body, guild)
@@ -966,78 +972,72 @@ def build_app(cog: Any) -> web.Application:
             "effective_values": serialize_settings_values(effective_cfg),
         })
 
+    async def handle_get_guild_overview(request: web.Request) -> web.Response:
+        _sess, guild = await _require_guild_access(request, write=False)
+        return web.json_response(await build_guild_overview(cog.bot, guild))
+
     async def handle_guild_logging(request: web.Request) -> web.Response:
-        sess = _require_session(request)
+        _sess, guild = await _require_guild_access(request, write=False)
+        return web.json_response(await get_guild_logging_state(cog.bot, guild))
+
+    async def handle_patch_guild_logging(request: web.Request) -> web.Response:
+        sess, guild = await _require_guild_access(request, write=True)
+        body = await _read_json_body(request)
         try:
-            guild_id = int(request.match_info["guild_id"])
-        except ValueError:
-            return web.json_response({"error": "Invalid guild ID."}, status=400)
+            updated = await patch_guild_logging_state(cog.bot, guild, body)
+        except ValidationError as verr:
+            return web.json_response({"error": str(verr)}, status=400)
+        log.info("[SabbyWeb] User %s updated guild %s logging: %s", sess["uid"], guild.id, updated)
+        state = await get_guild_logging_state(cog.bot, guild)
+        state["ok"] = True
+        state["updated"] = updated
+        return web.json_response(state)
 
-        guild = await _get_managed_guild(cog.bot, sess["uid"], guild_id)
-        if guild is None:
-            return web.json_response(
-                {"error": "You need the Manage Server permission in this server."},
-                status=403,
-            )
+    async def handle_get_guild_moderation(request: web.Request) -> web.Response:
+        _sess, guild = await _require_guild_access(request, write=False)
+        return web.json_response(await get_guild_moderation_state(cog.bot, guild))
 
-        def _fmt_channel(cid: Any) -> Optional[Dict[str, str]]:
-            if not cid:
-                return None
-            try:
-                ch = guild.get_channel(int(cid)) if hasattr(guild, "get_channel") else None
-                return {"id": str(int(cid)), "name": str(ch.name) if ch else f"#{cid}"}
-            except Exception:
-                return None
-
-        sources: List[Dict[str, Any]] = []
-
-        # Red core modlog
+    async def handle_patch_guild_moderation(request: web.Request) -> web.Response:
+        sess, guild = await _require_guild_access(request, write=True)
+        body = await _read_json_body(request)
         try:
-            from redbot.core import modlog as red_modlog
+            updated = await patch_guild_moderation_state(cog.bot, guild, body)
+        except ValidationError as verr:
+            return web.json_response({"error": str(verr)}, status=400)
+        log.info("[SabbyWeb] User %s updated guild %s moderation: %s", sess["uid"], guild.id, updated)
+        state = await get_guild_moderation_state(cog.bot, guild)
+        state["ok"] = True
+        state["updated"] = updated
+        return web.json_response(state)
 
-            ml_ch = await red_modlog.get_modlog_channel(guild)
-            sources.append({
-                "source": "Red ModLog",
-                "channel": {"id": str(ml_ch.id), "name": str(ml_ch.name)} if ml_ch else None,
-                "events": ["mod cases"],
-            })
-        except Exception:
-            pass
+    async def handle_get_guild_community(request: web.Request) -> web.Response:
+        _sess, guild = await _require_guild_access(request, write=False)
+        return web.json_response(await get_guild_community_state(cog.bot, guild))
 
-        # Third-party logging cogs (read-only)
-        for cog_name in ("ExtendedModLog", "GuildLog", "ImageLog"):
-            lcog = cog.bot.get_cog(cog_name) if hasattr(cog.bot, "get_cog") else None
-            if lcog is None or not hasattr(lcog, "config"):
-                continue
-            try:
-                gdata = await lcog.config.guild(guild).all()
-                if cog_name == "ExtendedModLog":
-                    events_summary = []
-                    for ev_name, ev_cfg in gdata.items():
-                        if isinstance(ev_cfg, dict) and ev_cfg.get("enabled"):
-                            events_summary.append({
-                                "event": str(ev_name),
-                                "channel": _fmt_channel(ev_cfg.get("channel")),
-                            })
-                    sources.append({
-                        "source": "ExtendedModLog",
-                        "channel": None,
-                        "events": events_summary,
-                    })
-                else:
-                    sources.append({
-                        "source": cog_name,
-                        "channel": _fmt_channel(gdata.get("channel")),
-                        "events": [],
-                    })
-            except Exception as exc:
-                log.debug("Could not read %s logging summary: %s", cog_name, exc)
+    async def handle_patch_guild_community(request: web.Request) -> web.Response:
+        sess, guild = await _require_guild_access(request, write=True)
+        body = await _read_json_body(request)
+        try:
+            updated = await patch_guild_community_state(cog.bot, guild, body, actor_id=int(sess["uid"]))
+        except ValidationError as verr:
+            return web.json_response({"error": str(verr)}, status=400)
+        log.info("[SabbyWeb] User %s updated guild %s community: %s", sess["uid"], guild.id, updated)
+        state = await get_guild_community_state(cog.bot, guild)
+        state["ok"] = True
+        state["updated"] = updated
+        return web.json_response(state)
 
-        return web.json_response({
-            "guild_id": str(guild_id),
-            "read_only": True,
-            "sources": sources,
-        })
+    async def handle_post_guild_embed_send(request: web.Request) -> web.Response:
+        sess, guild = await _require_guild_access(request, write=True)
+        body = await _read_json_body(request)
+        try:
+            res = await send_guild_embed_message(cog.bot, guild, int(sess["uid"]), body)
+        except ChannelPermissionError as perr:
+            return web.json_response({"error": str(perr)}, status=403)
+        except ValidationError as verr:
+            return web.json_response({"error": str(verr)}, status=400)
+        log.info("[SabbyWeb] User %s sent embed in guild %s channel %s", sess["uid"], guild.id, res.get("channel_id"))
+        return web.json_response(res)
 
     # ── Owner-Only Routes ────────────────────────────────────────────────────
 
@@ -1210,9 +1210,16 @@ def build_app(cog: Any) -> web.Application:
     app.router.add_post("/auth/logout", handle_auth_logout)
     app.router.add_get("/me", handle_me)
     app.router.add_get("/guilds", handle_guilds)
+    app.router.add_get("/guilds/{guild_id}/overview", handle_get_guild_overview)
     app.router.add_get("/guilds/{guild_id}/settings", handle_get_guild_settings)
     app.router.add_patch("/guilds/{guild_id}/settings", handle_patch_guild_settings)
     app.router.add_get("/guilds/{guild_id}/logging", handle_guild_logging)
+    app.router.add_patch("/guilds/{guild_id}/logging", handle_patch_guild_logging)
+    app.router.add_get("/guilds/{guild_id}/moderation", handle_get_guild_moderation)
+    app.router.add_patch("/guilds/{guild_id}/moderation", handle_patch_guild_moderation)
+    app.router.add_get("/guilds/{guild_id}/community", handle_get_guild_community)
+    app.router.add_patch("/guilds/{guild_id}/community", handle_patch_guild_community)
+    app.router.add_post("/guilds/{guild_id}/embeds/send", handle_post_guild_embed_send)
     app.router.add_get("/owner/ai", handle_owner_ai)
     app.router.add_get("/owner/cogs", handle_owner_cogs)
     app.router.add_post("/owner/cogs/{name}/reload", handle_owner_cog_reload)
