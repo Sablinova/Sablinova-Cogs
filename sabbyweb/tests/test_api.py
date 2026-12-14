@@ -55,7 +55,7 @@ class FakeSabbyCoreCog:
             get_api_settings=AsyncMock(return_value={"endpoint": "https://example-llm.test/v1/responses", "api_key": "sk-super-secret-value-999999"}),
             get_model_settings=AsyncMock(return_value={"model": "gpt-6.2-sol", "streaming": False}),
             get_backup_models=AsyncMock(return_value=["gpt-6.2-astra"]),
-            get_effective_settings=self._get_effective,
+            get_effective_config=self._get_effective,
         )
 
     async def _get_effective(self, guild_id: int | None = None) -> dict:
@@ -77,17 +77,19 @@ class FakeSabbyCoreCog:
             "debug_channel_id": None,
         }
         if guild_id is not None:
-            for k, v in (self._guild_stores.get(int(guild_id)) or {}).items():
-                if v is not None:
-                    base[k] = v
+            g_store = self._guild_stores.get(int(guild_id)) or {}
+            if g_store.get("override_global", False):
+                for k, v in g_store.items():
+                    if v is not None and k != "override_global":
+                        base[k] = v
         return base
 
 
 def _make_guild(gid: int, name: str, admin_uid: int, regular_uid: int):
-    role_mod = SimpleNamespace(id=501, name="Mods", position=5, is_default=lambda: False)
-    role_ev = SimpleNamespace(id=500, name="@everyone", position=0, is_default=lambda: True)
-    ch_gen = SimpleNamespace(id=601, name="general", position=0)
-    ch_dbg = SimpleNamespace(id=602, name="bot-debug", position=1)
+    role_mod = SimpleNamespace(id=1294601384028672501, name="Mods", position=5, is_default=lambda: False)
+    role_ev = SimpleNamespace(id=1294601384028672500, name="@everyone", position=0, is_default=lambda: True)
+    ch_gen = SimpleNamespace(id=1294601384028672601, name="general", position=0)
+    ch_dbg = SimpleNamespace(id=1483085095995965483, name="bot-debug", position=1)
 
     members = {
         admin_uid: SimpleNamespace(
@@ -109,7 +111,7 @@ def _make_guild(gid: int, name: str, admin_uid: int, regular_uid: int):
         roles=[role_ev, role_mod],
         text_channels=[ch_gen, ch_dbg],
         get_member=lambda uid: members.get(int(uid)),
-        get_channel=lambda cid: {601: ch_gen, 602: ch_dbg}.get(int(cid)),
+        get_channel=lambda cid: {1294601384028672601: ch_gen, 1483085095995965483: ch_dbg}.get(int(cid)),
     )
     return guild
 
@@ -294,10 +296,14 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
         )
         assert r_patch_reg.status == 403
 
-        # Admin sees guild and reads settings
+        # Admin sees guild and reads settings cleanly without error
         adm_cookies, adm_headers = _auth_headers_and_cookies(admin_uid)
         r_g_adm = await client.get("/guilds", cookies=adm_cookies)
         assert len((await r_g_adm.json())["guilds"]) == 1
+        r_set_adm = await client.get(f"/guilds/{guild.id}/settings", cookies=adm_cookies)
+        assert r_set_adm.status == 200
+        set_json = await r_set_adm.json()
+        assert set_json["guild"]["id"] == str(guild.id)
 
         # Missing CSRF -> 403
         _, no_csrf_headers = _auth_headers_and_cookies(admin_uid, csrf=None)
@@ -335,7 +341,7 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
             )
             assert r_bad.status == 400, f"Expected 400 for {forbidden_payload}, got {r_bad.status}"
 
-        # Valid partial update persists directly into SabbyCore config
+        # Valid partial update persists directly into SabbyCore config and preserves 64-bit snowflakes
         r_ok = await client.patch(
             f"/guilds/{guild.id}/settings",
             cookies=adm_cookies,
@@ -344,16 +350,21 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
                 "websearch_enabled": False,
                 "trigger_mode": "active_chat",
                 "conversation_linger_timeout": 90,
-                "whitelist_roles": [501],
-                "debug_channel_id": 602,
+                "whitelist_roles": ["1294601384028672501"],
+                "debug_channel_id": "1483085095995965483",
             },
         )
         assert r_ok.status == 200
+        ok_json = await r_ok.json()
+        assert stores[guild.id]["override_global"] is True
         assert stores[guild.id]["websearch_enabled"] is False
         assert stores[guild.id]["trigger_mode"] == "active_chat"
         assert stores[guild.id]["conversation_linger_timeout"] == 90
-        assert stores[guild.id]["whitelist_roles"] == [501]
-        assert stores[guild.id]["debug_channel_id"] == 602
+        assert stores[guild.id]["whitelist_roles"] == [1294601384028672501]
+        assert stores[guild.id]["debug_channel_id"] == 1483085095995965483
+        assert ok_json["values"]["debug_channel_id"] == "1483085095995965483"
+        assert ok_json["effective_values"]["debug_channel_id"] == "1483085095995965483"
+        assert ok_json["effective_values"]["whitelist_roles"] == ["1294601384028672501"]
 
 
 @pytest.mark.asyncio

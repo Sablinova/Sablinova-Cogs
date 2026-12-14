@@ -233,3 +233,23 @@ def validate_guild_settings_patch(payload: Any, guild: Any) -> Dict[str, Any]:
             raise ValidationError(f"Unsupported schema kind for '{key}'.")
 
     return validated
+
+
+def serialize_settings_values(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Serializes EDITABLE_GUILD_KEYS for JSON responses.
+    Converts 64-bit Discord snowflakes (channel/role/user IDs) to strings so JavaScript
+    does not lose precision on 18-19 digit IDs exceeding Number.MAX_SAFE_INTEGER.
+    """
+    out: Dict[str, Any] = {}
+    for key, spec in EDITABLE_GUILD_KEYS.items():
+        val = raw.get(key)
+        if val is None:
+            out[key] = None
+        elif spec.kind == "text_channel":
+            out[key] = str(val)
+        elif spec.kind in ("role_list", "user_list"):
+            out[key] = [str(item) for item in val] if isinstance(val, list) else None
+        else:
+            out[key] = val
+    return out
