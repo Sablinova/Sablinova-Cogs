@@ -776,3 +776,284 @@ async def test_cockpit_overview_logging_moderation_community_and_embeds(tmp_path
         send_json = await r_send.json()
         assert send_json["ok"] is True
         guild.get_channel(1294601384028672601).send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_owner_bot_profile_settings_and_cog_lifecycle(tmp_path):
+    """Verifies owner bot identity/settings/AI controls, SSRF/image/CSRF guards, and cog load/unload/reload."""
+    import base64
+
+    cog, owner_uid, admin_uid, _regular_uid, _guild, _stores = _make_mock_cog(tmp_path)
+    app = build_app(cog)
+    bot = cog.bot
+
+    # Enhance mock bot user, prefixes, color, Core cog, and SabbyCore setters
+    bot.user.name = "Project Sablinova"
+    bot.user.display_name = "Project Sablinova"
+    bot.user.avatar = SimpleNamespace(url="https://cdn.discordapp.com/avatars/1/a.png")
+    bot.user.banner = None
+    bot.user.edit = AsyncMock()
+    bot.change_presence = AsyncMock()
+    bot._prefixes = ["-"]
+    bot.get_valid_prefixes = AsyncMock(side_effect=lambda: list(bot._prefixes))
+    bot.set_prefixes = AsyncMock(side_effect=lambda p: bot._prefixes.__setitem__(slice(None), list(p)))
+    bot._color = SimpleNamespace(value=0x388BFF)
+    bot._config = SimpleNamespace(color=SimpleNamespace(set=AsyncMock(), __call__=AsyncMock(return_value=0x388BFF)))
+
+    core_calls = []
+
+    class FakeCore:
+        async def _load(self, pkgs):
+            core_calls.append(("load", list(pkgs)))
+            return {"loaded_packages": list(pkgs), "alreadyloaded_packages": [], "failed_packages": [], "notfound_packages": []}
+
+        async def _unload(self, pkgs):
+            core_calls.append(("unload", list(pkgs)))
+            return {"unloaded_packages": list(pkgs), "notloaded_packages": []}
+
+        async def _reload(self, pkgs):
+            core_calls.append(("reload", list(pkgs)))
+            return {"loaded_packages": list(pkgs), "failed_packages": [], "notfound_packages": []}
+
+    sc_cm = bot.get_cog("SabbyCore").config_manager
+    sc_state = {
+        "model": "gpt-4o",
+        "backup": ["gpt-4o-mini"],
+        "streaming": True,
+        "thinking_mode": False,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "trigger_mode": "mention",
+        "restricted_mode": False,
+        "free_only": False,
+        "websearch": True,
+    }
+    sc_cm.get_effective_config = AsyncMock(side_effect=lambda: dict(sc_state))
+    sc_cm.get_websearch_settings = AsyncMock(side_effect=lambda: {"enabled": sc_state["websearch"], "api_key": "SECRET_WS_KEY"})
+    sc_cm.set_model = AsyncMock(side_effect=lambda m: sc_state.__setitem__("model", m))
+    sc_cm.set_backup_models = AsyncMock(side_effect=lambda b: sc_state.__setitem__("backup", list(b)))
+    sc_cm.set_streaming = AsyncMock(side_effect=lambda v: sc_state.__setitem__("streaming", v))
+    sc_cm.set_thinking_mode = AsyncMock(side_effect=lambda v: sc_state.__setitem__("thinking_mode", v))
+    sc_cm.set_temperature = AsyncMock(side_effect=lambda v: sc_state.__setitem__("temperature", v))
+    sc_cm.set_max_tokens = AsyncMock(side_effect=lambda v: sc_state.__setitem__("max_tokens", v))
+    sc_cm.set_trigger_mode = AsyncMock(side_effect=lambda v, scope="global": sc_state.__setitem__("trigger_mode", v))
+    sc_cm.set_restricted_mode = AsyncMock(side_effect=lambda v: sc_state.__setitem__("restricted_mode", v))
+    sc_cm.set_free_only = AsyncMock(side_effect=lambda v: sc_state.__setitem__("free_only", v))
+    sc_cm.set_websearch_enabled = AsyncMock(side_effect=lambda v: sc_state.__setitem__("websearch", v))
+
+    orig_get_cog = bot.get_cog
+    fake_core = FakeCore()
+    bot.get_cog = lambda name: fake_core if name == "Core" else orig_get_cog(name)
+
+    owner_cookies, owner_headers = _auth_headers_and_cookies(owner_uid)
+    adm_cookies, adm_headers = _auth_headers_and_cookies(admin_uid)
+
+    async with TestClient(TestServer(app)) as client:
+        # Non-owner blocked with 403
+        r_forbid = await client.get("/owner/bot", cookies=adm_cookies)
+        assert r_forbid.status == 403
+
+        # Missing CSRF blocked with 403
+        r_nocsrf = await client.patch("/owner/bot/settings", cookies=owner_cookies, json={"prefixes": ["!"]})
+        assert r_nocsrf.status == 403
+
+        # GET /owner/bot never leaks API keys
+        r_get = await client.get("/owner/bot", cookies=owner_cookies)
+        assert r_get.status == 200
+        text_get = await r_get.text()
+        assert "SECRET_WS_KEY" not in text_get
+        data_get = await r_get.json()
+        assert data_get["bot"]["username"] == "Project Sablinova"
+        assert data_get["settings"]["prefixes"] == ["-"]
+
+        # SSRF & bad magic bytes blocked with 400
+        for bad_url in ("http://example.com/a.png", "https://127.0.0.1/a.png", "https://169.254.169.254/a.png"):
+            r_ssrf = await client.patch(
+                "/owner/bot/profile",
+                cookies=owner_cookies,
+                headers=owner_headers,
+                json={"avatar_url": bad_url},
+            )
+            assert r_ssrf.status == 400
+
+        r_bad_b64 = await client.patch(
+            "/owner/bot/profile",
+            cookies=owner_cookies,
+            headers=owner_headers,
+            json={"avatar_data": "data:image/png;base64,aGVsbG8="},
+        )
+        assert r_bad_b64.status == 400
+
+        # Valid PNG upload + username + presence
+        tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode()
+        r_prof = await client.patch(
+            "/owner/bot/profile",
+            cookies=owner_cookies,
+            headers=owner_headers,
+            json={
+                "username": "SablinovaBot",
+                "avatar_data": f"data:image/png;base64,{tiny_png}",
+                "presence": {"status": "dnd", "activity_type": "watching", "activity_name": "project.sablinova.com"},
+            },
+        )
+        assert r_prof.status == 200
+        bot.user.edit.assert_awaited_once()
+        bot.change_presence.assert_awaited_once()
+
+        # Global prefixes, embed color, and SabbyCore settings
+        r_set = await client.patch(
+            "/owner/bot/settings",
+            cookies=owner_cookies,
+            headers=owner_headers,
+            json={
+                "prefixes": ["-", "!"],
+                "embed_color": "#2563eb",
+                "sabbycore": {
+                    "primary_model": "claude-sonnet-4",
+                    "backup_models": ["gpt-4o-mini"],
+                    "streaming": False,
+                    "thinking_mode": True,
+                    "temperature": 0.4,
+                    "max_tokens": 4096,
+                    "trigger_mode": "always",
+                    "free_only": True,
+                },
+            },
+        )
+        assert r_set.status == 200
+        assert bot._prefixes == ["-", "!"]
+        assert sc_state["model"] == "claude-sonnet-4"
+        assert sc_state["thinking_mode"] is True
+
+        # Cog lifecycle: sabbyweb self-unload/reload blocked; valid load/unload/reload works
+        r_self_unload = await client.post("/owner/cogs/sabbyweb/unload", cookies=owner_cookies, headers=owner_headers)
+        assert r_self_unload.status == 400
+        r_load = await client.post("/owner/cogs/Defender/load", cookies=owner_cookies, headers=owner_headers)
+        assert r_load.status == 200
+        r_unload = await client.post("/owner/cogs/Defender/unload", cookies=owner_cookies, headers=owner_headers)
+        assert r_unload.status == 200
+        r_reload = await client.post("/owner/cogs/Defender/reload", cookies=owner_cookies, headers=owner_headers)
+        assert r_reload.status == 200
+        assert core_calls == [("load", ["defender"]), ("unload", ["defender"]), ("reload", ["defender"])]
+
+
+@pytest.mark.asyncio
+async def test_expanded_cockpit_cogs_sync_and_validation(tmp_path):
+    """Verifies GuildLog, InviteBlocklist, AntiPhishing, Filter (+pattern_cache), Mutes, Mod, AutoDelete, Reports, AutoRoom, MessagePinner."""
+    cog, _own, admin_uid, _regular_uid, guild, _stores = _make_mock_cog(tmp_path)
+    app = build_app(cog)
+    bot = cog.bot
+    gid = int(guild.id)
+
+    class AsyncVal:
+        def __init__(self, d, k):
+            self.d, self.k = d, k
+
+        async def __call__(self):
+            return self.d.get(self.k)
+
+        async def set(self, val):
+            self.d[self.k] = val
+
+    def make_cfg(init):
+        store = dict(init)
+
+        class C:
+            def guild(self, g):
+                class G:
+                    async def all(self):
+                        return dict(store)
+
+                    async def get_raw(self, key, default=None):
+                        return store.get(key, default)
+
+                    async def set_raw(self, key, value):
+                        store[key] = value
+
+                    def __getattr__(self, key):
+                        return AsyncVal(store, key)
+
+                return G()
+
+        return C(), store
+
+    gl_cfg, gl_store = make_cfg({"channel": None, "embeds": True, "join": {"msg": "hi", "color": 0}, "leave": {"msg": "bye", "color": 0}})
+    ib_cfg, ib_store = make_cfg({"all_invites": False, "blacklist": [], "whitelist": [], "immunity_list": []})
+    ap_cfg, ap_store = make_cfg({"action": "notify", "log_channel": None, "caught": 3})
+    flt_cfg, flt_store = make_cfg({"filter": ["badword"], "filterban_count": 0, "filterban_time": 0, "filter_names": False, "filter_default_name": "John Doe"})
+    flt_cog = SimpleNamespace(config=flt_cfg, pattern_cache={(gid, None): "CACHED_REGEX", (gid, 1294601384028672601): "CACHED_CH"})
+    mutes_cfg, mutes_store = make_cfg({"mute_role": None, "notification_channel": None, "default_time": 0, "dm": False, "show_mod": False})
+    mod_cfg, mod_store = make_cfg({"respect_hierarchy": True, "delete_repeats": -1, "delete_delay": -1, "dm_on_kickban": False, "require_reason": False, "default_tempban_duration": 86400, "track_nicknames": True})
+    ad_cfg, ad_store = make_cfg({"log_channel": None, "ignore": [], "channels": {"1294601384028672601": 60}})
+    rep_cfg, rep_store = make_cfg({"active": False, "output_channel": None, "next_ticket": 1})
+    ar_cfg, ar_store = make_cfg({"admin_access": True, "mod_access": False})
+    mp_cfg, mp_store = make_cfg({"cycle_pins": False})
+
+    extra_cogs = {
+        "GuildLog": SimpleNamespace(config=gl_cfg),
+        "InviteBlocklist": SimpleNamespace(config=ib_cfg),
+        "AntiPhishing": SimpleNamespace(config=ap_cfg),
+        "Filter": flt_cog,
+        "Mutes": SimpleNamespace(config=mutes_cfg),
+        "Mod": SimpleNamespace(config=mod_cfg),
+        "AutoDelete": SimpleNamespace(config=ad_cfg),
+        "Reports": SimpleNamespace(config=rep_cfg),
+        "AutoRoom": SimpleNamespace(config=ar_cfg),
+        "MessagePinner": SimpleNamespace(settings=mp_cfg),
+    }
+    orig_get_cog = bot.get_cog
+    bot.get_cog = lambda name: extra_cogs[name] if name in extra_cogs else orig_get_cog(name)
+
+    adm_cookies, adm_headers = _auth_headers_and_cookies(admin_uid)
+    async with TestClient(TestServer(app)) as client:
+        # Logging: GuildLog
+        r_log = await client.patch(
+            f"/guilds/{gid}/logging",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"guildlog": {"channel": "1294601384028672601", "embeds": False, "join_msg": "Welcome!", "leave_msg": "Goodbye!"}},
+        )
+        assert r_log.status == 200
+        assert gl_store["channel"] == 1294601384028672601
+        assert gl_store["embeds"] is False
+        assert gl_store["join"]["msg"] == "Welcome!"
+
+        # Moderation: InviteBlocklist, AntiPhishing, Filter (clears pattern_cache), Mutes, Mod, AutoDelete
+        r_mod = await client.patch(
+            f"/guilds/{gid}/moderation",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "invite_blocklist": {"all_invites": True, "whitelist": ["123456789012345678"]},
+                "antiphishing": {"action": "ban", "log_channel": "1294601384028672601"},
+                "filter": {"words": ["spam", "scam"], "filterban_count": 3, "filterban_time": 600, "filter_names": True},
+                "mutes": {"mute_role": "1294601384028672501", "default_time": 900, "dm": True, "show_mod": True},
+                "mod": {"require_reason": True, "delete_repeats": 3},
+                "autodelete": {"log_channel": "1294601384028672601"},
+            },
+        )
+        assert r_mod.status == 200
+        assert ib_store["all_invites"] is True
+        assert ib_store["whitelist"] == [123456789012345678]
+        assert ap_store["action"] == "ban"
+        assert flt_store["filter"] == ["spam", "scam"]
+        assert flt_cog.pattern_cache == {}  # RAM cache cleared!
+        assert mutes_store["mute_role"] == 1294601384028672501
+        assert mod_store["require_reason"] is True
+        assert ad_store["log_channel"] == 1294601384028672601
+
+        # Community: Reports, AutoRoom, MessagePinner
+        r_comm = await client.patch(
+            f"/guilds/{gid}/community",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={
+                "reports": {"active": True, "output_channel": "1294601384028672601"},
+                "autoroom": {"admin_access": True, "mod_access": True},
+                "message_pinner": {"cycle_pins": True},
+            },
+        )
+        assert r_comm.status == 200
+        assert rep_store["active"] is True
+        assert ar_store["mod_access"] is True
+        assert mp_store["cycle_pins"] is True
