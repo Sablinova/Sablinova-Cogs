@@ -38,6 +38,7 @@ from .settings_schema import (
     EDITABLE_GUILD_KEYS,
     ValidationError,
     serialize_schema,
+    serialize_settings_values,
     validate_guild_settings_patch,
 )
 
@@ -708,10 +709,10 @@ def build_app(cog: Any) -> web.Application:
 
         cm = sc.config_manager
         raw_guild_cfg = await cm.config.guild(guild).all()
-        effective_cfg = await cm.get_effective_settings(guild_id=guild_id)
+        effective_cfg = await cm.get_effective_config(guild_id=guild_id)
 
-        values = {k: raw_guild_cfg.get(k) for k in EDITABLE_GUILD_KEYS}
-        effective = {k: effective_cfg.get(k) for k in EDITABLE_GUILD_KEYS}
+        values = serialize_settings_values(raw_guild_cfg)
+        effective = serialize_settings_values(effective_cfg)
 
         channels = [
             {"id": str(c.id), "name": str(c.name)}
@@ -774,14 +775,22 @@ def build_app(cog: Any) -> web.Application:
             await guild_group.set_raw(key, value=val)
 
         updated_raw = await guild_group.all()
-        effective_cfg = await sc.config_manager.get_effective_settings(guild_id=guild_id)
+        has_override = any(
+            updated_raw.get(k) is not None
+            for k in updated_raw.keys()
+            if k not in ("override_global", "memories", "channel_shortcuts")
+        )
+        if bool(updated_raw.get("override_global", False)) != has_override:
+            await guild_group.set_raw("override_global", value=has_override)
+
+        effective_cfg = await sc.config_manager.get_effective_config(guild_id=guild_id)
         log.info("[SabbyWeb] User %s updated guild %s settings: %s", sess["uid"], guild_id, sorted(validated.keys()))
 
         return web.json_response({
             "ok": True,
             "updated": sorted(validated.keys()),
-            "values": {k: updated_raw.get(k) for k in EDITABLE_GUILD_KEYS},
-            "effective_values": {k: effective_cfg.get(k) for k in EDITABLE_GUILD_KEYS},
+            "values": serialize_settings_values(updated_raw),
+            "effective_values": serialize_settings_values(effective_cfg),
         })
 
     async def handle_guild_logging(request: web.Request) -> web.Response:
