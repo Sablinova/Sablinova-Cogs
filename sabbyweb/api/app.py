@@ -46,7 +46,68 @@ log = logging.getLogger("red.sablinova.sabbyweb.api")
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 DISCORD_OAUTH_AUTHORIZE = "https://discord.com/oauth2/authorize"
-HIDDEN_PUBLIC_COGS: Set[str] = {"Dev", "SabbyWeb", "Shell", "ConsoleLogs"}
+HIDDEN_PUBLIC_COGS: Set[str] = {"Dev", "SabbyWeb", "Shell", "ConsoleLogs", "Downloader", "Dashboard"}
+
+AI_SEARCH_COGS: Set[str] = {
+    "SabbyCore", "SabbyAiControll", "AIArt", "StableDiffusion", "DiscordSearch",
+    "Google", "GoogleIt", "Wikipedia", "Dictionary", "EasyTranslate",
+    "SabbyTranslate", "Cloudflare", "URLScan", "YouTube", "TheMovieDB",
+    "Coffeeani", "HoloWiki", "TeachMe",
+}
+
+MEDIA_MUSIC_COGS: Set[str] = {
+    "SabDownloader", "Spotify", "LastFM", "SmartLyrics", "Shazam", "AudioPlayer",
+    "PfpImgen", "ImageMaker", "Image", "PetPet", "CrabRave", "EmojiTools",
+    "EmojiSteal", "EmojiGrabber", "EmojiMixup", "EmojiEverywhere", "Emotes",
+    "YTD", "GameDL", "RYDCog", "LinkFixer", "Streams", "RSSNotifier",
+}
+
+GAMES_FUN_COGS: Set[str] = {
+    "Adventure", "AudioTrivia", "BattleRoyale", "CardsAgainstHumanity", "Casino",
+    "CatFact", "Compliment", "Connect4", "ConversationGames", "DankUtils",
+    "Economy", "EconomyTrack", "ExtendedEconomy", "Events", "FastClickGame",
+    "Flags", "Fun", "Hangman", "HitOrMiss", "Insult", "Kill", "Lenny", "LoveCalc",
+    "Meme", "MineSweeper", "RPS", "Randomness", "Riddles", "RolloutGame",
+    "Snake", "TTT", "TypeRacer", "UTTT", "Unbelievaboat", "WordleGame", "WorldCup",
+}
+
+STAFF_SETUP_COGS: Set[str] = {
+    "Defender", "Mod", "Warnings", "Mutes", "Purge", "Lock", "Lockdown",
+    "Restrict", "InviteBlocklist", "InviteRole", "ExtendedModLog", "ModLog",
+    "ImageLog", "AltDentifier", "BanCheck", "BanMessage", "Filter", "AutoDelete",
+    "Permissions", "Security", "RoleTools", "RoleAll", "Admin", "ReTrigger",
+    "Tickets", "SabHoneypot", "SabMuteMessage", "NitroRole", "ClaimRole",
+    "TempRoles", "Sticky", "StickyMember", "StatusRole", "Webhook", "EmbedUtils",
+    "Tags", "SlashTags", "SabbySlashTags", "AddImage", "ClearChannel",
+    "Cartographer", "ForceMention", "HidePing", "NameChanger", "Say", "Speak",
+    "Bridge", "Rift", "ExportChannel", "Index", "InfoChannel", "LinkQuoter",
+    "MessagePinner", "Reports", "ServerSupporters", "StatTrack", "StripeIdentity",
+    "TipModal", "LXTickety", "CodeSnippets", "PStreamStatus", "PubProxy",
+    "FluxerBridge", "Forward", "Freshmeat", "FilterCheck", "EventConfig",
+    "System", "CategoryHelp",
+}
+
+CORE_STAFF_ROOTS: Set[str] = {"autoimmune", "command", "embedset", "ignore"}
+
+FEATURED_ROOTS: Dict[str, int] = {
+    name: idx
+    for idx, name in enumerate([
+        "dl", "dlaudio", "dlhd", "spotify", "lyrics", "shazam", "fm",
+        "browse", "memory", "extracttext", "translate", "fulltranslate",
+        "dcheck", "dupcoming", "dadd", "guide", "manifest",
+        "snipe", "esnipe", "remindme", "remind", "wordle", "connect4",
+        "ttt", "trivia", "adventure", "blackjack", "autoroom",
+        "avatar", "serverinfo", "weather", "wikipedia", "policy",
+    ])
+}
+
+CATEGORY_ORDER: Tuple[str, ...] = (
+    "AI & Search",
+    "Media & Music",
+    "Games & Fun",
+    "Utilities",
+    "Staff & Setup",
+)
 
 
 def _client_ip(request: web.Request) -> str:
@@ -106,10 +167,103 @@ def _command_is_public(cmd: Any) -> bool:
     return True
 
 
+def _is_staff_command(cmd: Any, cog_name: str, qname: str) -> bool:
+    root = qname.split()[0].lower() if qname else ""
+    if cog_name == "Core" and root in CORE_STAFF_ROOTS:
+        return True
+    if cog_name in STAFF_SETUP_COGS:
+        return True
+    if (
+        (root.endswith("set") and root not in ("setmylanguage", "settime", "sunset"))
+        or (root.startswith("set") and len(root) > 6 and root not in ("setmylanguage", "settime"))
+        or root in ("anticheat", "eventlink", "inviteprune", "sabdownloader")
+    ):
+        return True
+
+    cur = cmd
+    while cur is not None:
+        req = getattr(cur, "requires", None)
+        priv = getattr(req, "privilege_level", None) if req is not None else None
+        if priv is not None:
+            pname = str(getattr(priv, "name", priv)).upper()
+            if pname in ("MOD", "ADMIN", "GUILD_OWNER"):
+                return True
+            try:
+                if isinstance(priv, int) and not isinstance(priv, bool) and 2 <= int(priv) <= 4:
+                    return True
+            except Exception:
+                pass
+        for chk in getattr(cur, "checks", []) or []:
+            cname = f"{getattr(chk, '__qualname__', '')} {getattr(chk, '__name__', '')}".lower()
+            if any(tok in cname for tok in ("mod_or_permissions", "admin_or_permissions", "guildowner", "has_permissions")):
+                return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _classify_category(cog_name: str, root: str, staff_only: bool) -> str:
+    if staff_only:
+        return "Staff & Setup"
+    if cog_name in AI_SEARCH_COGS or root in ("browse", "memory", "remember", "extracttext", "translate", "fulltranslate", "livetranslate", "google", "wikipedia", "dictionary", "anilist", "anime"):
+        return "AI & Search"
+    if cog_name in MEDIA_MUSIC_COGS or root in ("dl", "dlaudio", "dlhd", "download", "spotify", "lyrics", "shazam", "fm", "scrobble"):
+        return "Media & Music"
+    if cog_name in GAMES_FUN_COGS or root in ("wordle", "connect4", "ttt", "trivia", "adventure", "blackjack", "rps", "hangman", "snake"):
+        return "Games & Fun"
+    return "Utilities"
+
+
+def _clean_description(raw_desc: Any) -> str:
+    txt = str(raw_desc or "").strip()
+    if not txt:
+        return ""
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
+    if first.startswith("[Admin] "):
+        first = first[8:]
+    return first[:240]
+
+
 def _collect_public_commands(bot: Any, prefix: str) -> Dict[str, Any]:
     commands_out: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str]] = set()
     cog_counts: Dict[str, int] = {}
+    cat_counts: Dict[str, int] = {c: 0 for c in CATEGORY_ORDER}
+
+    def _append_entry(
+        *,
+        kind: str,
+        qname: str,
+        cog_name: str,
+        sig: str,
+        desc: Any,
+        aliases: List[str],
+        staff_only: bool,
+        has_parent: bool,
+    ) -> None:
+        parts = qname.split()
+        root = parts[0].lower() if parts else qname.lower()
+        is_sub = bool(has_parent or len(parts) > 1)
+        lead = "/" if kind == "slash" else prefix
+        copy_text = f"{lead}{qname}"
+        usage = f"{copy_text} {sig}".strip()
+        category = _classify_category(cog_name, root, staff_only)
+        commands_out.append({
+            "name": qname,
+            "root": root,
+            "is_subcommand": is_sub,
+            "kind": kind,
+            "cog": cog_name,
+            "category": category,
+            "staff_only": staff_only,
+            "signature": sig,
+            "copy_text": copy_text,
+            "description": _clean_description(desc),
+            "usage": usage,
+            "aliases": aliases,
+        })
+        cog_counts[cog_name] = cog_counts.get(cog_name, 0) + 1
+        cat_counts[category] = cat_counts.get(category, 0) + 1
 
     walk_fn = getattr(bot, "walk_commands", None)
     if callable(walk_fn):
@@ -122,24 +276,24 @@ def _collect_public_commands(bot: Any, prefix: str) -> Dict[str, Any]:
             seen.add(("prefix", qname))
             cog_name = str(getattr(cmd, "cog_name", None) or "Core")
             sig = str(getattr(cmd, "signature", "") or "").strip()
-            usage = f"{prefix}{qname} {sig}".strip()
             desc = (
                 getattr(cmd, "short_doc", None)
                 or getattr(cmd, "help", None)
                 or getattr(cmd, "description", None)
                 or ""
             )
-            desc_line = str(desc).strip().splitlines()[0] if str(desc).strip() else ""
             aliases = [str(a) for a in (getattr(cmd, "aliases", None) or []) if a]
-            commands_out.append({
-                "name": qname,
-                "kind": "prefix",
-                "cog": cog_name,
-                "description": desc_line[:240],
-                "usage": usage,
-                "aliases": aliases,
-            })
-            cog_counts[cog_name] = cog_counts.get(cog_name, 0) + 1
+            staff_only = _is_staff_command(cmd, cog_name, qname)
+            _append_entry(
+                kind="prefix",
+                qname=qname,
+                cog_name=cog_name,
+                sig=sig,
+                desc=desc,
+                aliases=aliases,
+                staff_only=staff_only,
+                has_parent=getattr(cmd, "parent", None) is not None,
+            )
 
     # Also collect app / slash commands from bot.tree if available
     tree = getattr(bot, "tree", None)
@@ -147,6 +301,11 @@ def _collect_public_commands(bot: Any, prefix: str) -> Dict[str, Any]:
     if callable(get_tree_cmds):
         try:
             for sc in get_tree_cmds():
+                # Skip right-click User/Message context menu commands (not runnable via /slash in chat)
+                cmd_type = getattr(sc, "type", None)
+                type_val = getattr(cmd_type, "value", cmd_type)
+                if type_val is not None and str(type_val) not in ("1", "AppCommandType.chat_input", "chat_input"):
+                    continue
                 sname = str(getattr(sc, "qualified_name", getattr(sc, "name", ""))).strip()
                 if not sname or ("slash", sname) in seen:
                     continue
@@ -161,29 +320,43 @@ def _collect_public_commands(bot: Any, prefix: str) -> Dict[str, Any]:
                     for p in params
                     if hasattr(p, "name")
                 )
-                usage = f"/{sname} {param_sig}".strip()
                 desc = str(getattr(sc, "description", "") or "").strip()
-                commands_out.append({
-                    "name": sname,
-                    "kind": "slash",
-                    "cog": cog_name,
-                    "description": desc[:240],
-                    "usage": usage,
-                    "aliases": [],
-                })
-                cog_counts[cog_name] = cog_counts.get(cog_name, 0) + 1
+                staff_only = _is_staff_command(sc, cog_name, sname)
+                _append_entry(
+                    kind="slash",
+                    qname=sname,
+                    cog_name=cog_name,
+                    sig=param_sig,
+                    desc=desc,
+                    aliases=[],
+                    staff_only=staff_only,
+                    has_parent=" " in sname,
+                )
         except Exception as exc:
             log.debug("Could not enumerate app tree commands: %s", exc)
 
-    commands_out.sort(key=lambda c: (c["cog"].lower(), c["name"].lower()))
+    def _sort_key(c: Dict[str, Any]) -> Tuple[int, int, int, str, str]:
+        feat_rank = FEATURED_ROOTS.get(c["root"], 999)
+        tier = 2 if c["staff_only"] else (0 if feat_rank < 999 else 1)
+        sub_rank = 1 if c["is_subcommand"] else 0
+        return (tier, feat_rank, sub_rank, c["root"], c["name"].lower())
+
+    commands_out.sort(key=_sort_key)
     cogs_list = [
         {"name": k, "count": v}
         for k, v in sorted(cog_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+    categories_list = [
+        {"name": cat, "count": cat_counts.get(cat, 0)}
+        for cat in CATEGORY_ORDER
+        if cat_counts.get(cat, 0) > 0
     ]
     return {
         "prefix": prefix,
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "total": len(commands_out),
+        "root_total": sum(1 for c in commands_out if not c["is_subcommand"]),
+        "categories": categories_list,
         "cogs": cogs_list,
         "commands": commands_out,
     }

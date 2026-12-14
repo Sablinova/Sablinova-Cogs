@@ -256,6 +256,12 @@ async def test_public_status_and_commands_hide_owner_and_hidden(tmp_path):
         assert "policy" in names
         assert "eval" not in names
         assert "secretcmd" not in names
+        policy_entry = next(c for c in cdata["commands"] if c["name"] == "policy")
+        assert policy_entry["category"] == "Utilities"
+        assert policy_entry["copy_text"] == "-policy"
+        assert policy_entry["staff_only"] is False
+        assert cdata["root_total"] >= 1
+        assert len(cdata["categories"]) >= 1
 
 
 @pytest.mark.asyncio
