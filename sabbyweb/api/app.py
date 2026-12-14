@@ -53,6 +53,13 @@ from .guild_modules import (
     send_guild_embed_message,
     serialize_guild_directory,
 )
+from .owner_controls import (
+    OwnerValidationError,
+    get_owner_bot_state,
+    manage_owner_cog,
+    patch_owner_bot_profile,
+    patch_owner_bot_settings,
+)
 
 log = logging.getLogger("red.sablinova.sabbyweb.api")
 
@@ -1087,51 +1094,64 @@ def build_app(cog: Any) -> web.Application:
             })
         return web.json_response({"total": len(items), "cogs": items})
 
+    async def handle_owner_bot_get(request: web.Request) -> web.Response:
+        await _require_owner(request)
+        return web.json_response(await get_owner_bot_state(cog.bot))
+
+    async def handle_owner_bot_profile_patch(request: web.Request) -> web.Response:
+        sess = await _require_owner(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"owner_profile:{sess['uid']}", capacity=8.0, refill_per_sec=0.15)
+        body = await _read_json_body(request)
+        try:
+            updated = await patch_owner_bot_profile(cog.bot, body, owner_uid=sess["uid"])
+            return web.json_response(updated)
+        except OwnerValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Failed updating bot profile: %s", exc, exc_info=True)
+            return web.json_response({"error": f"Failed updating bot profile: {exc}"}, status=500)
+
+    async def handle_owner_bot_settings_patch(request: web.Request) -> web.Response:
+        sess = await _require_owner(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"owner_settings:{sess['uid']}", capacity=15.0, refill_per_sec=0.3)
+        body = await _read_json_body(request)
+        try:
+            updated = await patch_owner_bot_settings(cog.bot, body, owner_uid=sess["uid"])
+            return web.json_response(updated)
+        except OwnerValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Failed updating bot settings: %s", exc, exc_info=True)
+            return web.json_response({"error": f"Failed updating bot settings: {exc}"}, status=500)
+
+    async def handle_owner_cog_load(request: web.Request) -> web.Response:
+        sess = await _require_owner(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"cog_lifecycle:{sess['uid']}", capacity=15.0, refill_per_sec=0.25)
+        status, res = await manage_owner_cog(
+            cog.bot, "load", request.match_info["name"], owner_uid=sess["uid"], commands_cache=commands_cache
+        )
+        return web.json_response(res, status=status)
+
+    async def handle_owner_cog_unload(request: web.Request) -> web.Response:
+        sess = await _require_owner(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"cog_lifecycle:{sess['uid']}", capacity=15.0, refill_per_sec=0.25)
+        status, res = await manage_owner_cog(
+            cog.bot, "unload", request.match_info["name"], owner_uid=sess["uid"], commands_cache=commands_cache
+        )
+        return web.json_response(res, status=status)
+
     async def handle_owner_cog_reload(request: web.Request) -> web.Response:
         sess = await _require_owner(request)
         _require_csrf_and_origin(request, sess)
         _enforce_rate_limit(request, f"reload:{sess['uid']}", capacity=15.0, refill_per_sec=0.25)
-
-        raw_name = request.match_info["name"].strip()
-        if not raw_name or len(raw_name) > 64 or not all(ch.isalnum() or ch in ("_", "-") for ch in raw_name):
-            return web.json_response({"error": "Invalid cog name."}, status=400)
-        if raw_name.lower() == "sabbyweb":
-            return web.json_response(
-                {"error": "Reload sabbyweb from Discord so the HTTP server restarts cleanly."},
-                status=400,
-            )
-
-        pkg_name = raw_name.lower()
-        core_cog = cog.bot.get_cog("Core") if hasattr(cog.bot, "get_cog") else None
-        if core_cog is not None and hasattr(core_cog, "_reload"):
-            try:
-                result = await core_cog._reload([pkg_name])
-                # Invalidate public command cache after reload
-                commands_cache["expires"] = 0.0
-                return web.json_response({
-                    "ok": len(result.get("loaded_packages", [])) > 0 and not result.get("failed_packages"),
-                    "cog": raw_name,
-                    "loaded": list(result.get("loaded_packages", [])),
-                    "failed": list(result.get("failed_packages", [])),
-                    "not_found": list(result.get("not_found_packages", [])),
-                })
-            except Exception as exc:
-                log.error("[SabbyWeb] Failed reloading cog %s: %s", raw_name, exc, exc_info=True)
-                return web.json_response({"ok": False, "cog": raw_name, "error": str(exc)}, status=500)
-
-        # Fallback for unit tests / non-Red mock bots
-        reload_fn = getattr(cog.bot, "reload_extension", None)
-        if callable(reload_fn):
-            try:
-                res = reload_fn(pkg_name)
-                if asyncio.iscoroutine(res):
-                    await res
-                commands_cache["expires"] = 0.0
-                return web.json_response({"ok": True, "cog": raw_name, "loaded": [pkg_name], "failed": [], "not_found": []})
-            except Exception as exc:
-                return web.json_response({"ok": False, "cog": raw_name, "error": str(exc)}, status=500)
-
-        return web.json_response({"error": "Cog reload handler unavailable."}, status=503)
+        status, res = await manage_owner_cog(
+            cog.bot, "reload", request.match_info["name"], owner_uid=sess["uid"], commands_cache=commands_cache
+        )
+        return web.json_response(res, status=status)
 
     async def handle_owner_logs_stream(request: web.Request) -> web.StreamResponse:
         await _require_owner(request)
@@ -1202,7 +1222,7 @@ def build_app(cog: Any) -> web.Application:
             pass
         return resp
 
-    app = web.Application(middlewares=[cors_and_errors_middleware])
+    app = web.Application(middlewares=[cors_and_errors_middleware], client_max_size=12 * 1024 * 1024)
     app.router.add_get("/public/status", handle_public_status)
     app.router.add_get("/public/commands", handle_public_commands)
     app.router.add_get("/auth/login", handle_auth_login)
@@ -1220,8 +1240,13 @@ def build_app(cog: Any) -> web.Application:
     app.router.add_get("/guilds/{guild_id}/community", handle_get_guild_community)
     app.router.add_patch("/guilds/{guild_id}/community", handle_patch_guild_community)
     app.router.add_post("/guilds/{guild_id}/embeds/send", handle_post_guild_embed_send)
+    app.router.add_get("/owner/bot", handle_owner_bot_get)
+    app.router.add_patch("/owner/bot/profile", handle_owner_bot_profile_patch)
+    app.router.add_patch("/owner/bot/settings", handle_owner_bot_settings_patch)
     app.router.add_get("/owner/ai", handle_owner_ai)
     app.router.add_get("/owner/cogs", handle_owner_cogs)
+    app.router.add_post("/owner/cogs/{name}/load", handle_owner_cog_load)
+    app.router.add_post("/owner/cogs/{name}/unload", handle_owner_cog_unload)
     app.router.add_post("/owner/cogs/{name}/reload", handle_owner_cog_reload)
     app.router.add_get("/owner/logs/stream", handle_owner_logs_stream)
     return app

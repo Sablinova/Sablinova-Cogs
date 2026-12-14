@@ -537,11 +537,22 @@ async def get_guild_logging_state(bot: Any, guild: Any) -> Dict[str, Any]:
             pass
 
     glog = _get_cog(bot, "GuildLog")
-    guildlog_state: Dict[str, Any] = {"loaded": glog is not None, "channel": None}
+    guildlog_state: Dict[str, Any] = {
+        "loaded": glog is not None,
+        "channel": None,
+        "embeds": True,
+        "join_msg": "",
+        "leave_msg": "",
+    }
     if glog is not None and hasattr(glog, "config"):
         try:
             gldata = await glog.config.guild(guild).all()
             guildlog_state["channel"] = _str_id(gldata.get("channel"))
+            guildlog_state["embeds"] = bool(gldata.get("embeds", True))
+            jdata = gldata.get("join") if isinstance(gldata.get("join"), dict) else {}
+            ldata = gldata.get("leave") if isinstance(gldata.get("leave"), dict) else {}
+            guildlog_state["join_msg"] = str(jdata.get("msg", "") or "")
+            guildlog_state["leave_msg"] = str(ldata.get("msg", "") or "")
             sources.append({
                 "source": "GuildLog",
                 "channel": _fmt_channel_ref(guild, gldata.get("channel")),
@@ -708,6 +719,39 @@ async def patch_guild_logging_state(bot: Any, guild: Any, body: Any) -> List[str
             ram_guild["invite_links"] = flag
             updated.append("extendedmodlog.invite_links")
 
+    if "guildlog" in body:
+        glog = _get_cog(bot, "GuildLog")
+        if glog is None or not hasattr(glog, "config"):
+            raise ValidationError("GuildLog cog is not loaded.")
+        glpatch = body["guildlog"]
+        if not isinstance(glpatch, dict):
+            raise ValidationError("Field 'guildlog' must be an object.")
+        gg = glog.config.guild(guild)
+        if "channel" in glpatch:
+            cid = validate_channel_id(guild, glpatch["channel"], field="guildlog.channel", allow_none=True)
+            await gg.set_raw("channel", value=cid)
+            updated.append("guildlog.channel")
+        if "embeds" in glpatch:
+            flag = validate_bool(glpatch["embeds"], field="guildlog.embeds")
+            await gg.set_raw("embeds", value=flag)
+            updated.append("guildlog.embeds")
+        if "join_msg" in glpatch:
+            msg = str(glpatch["join_msg"] or "").strip()[:500]
+            cur_join = await gg.get_raw("join", default={})
+            if not isinstance(cur_join, dict):
+                cur_join = {}
+            cur_join["msg"] = msg
+            await gg.set_raw("join", value=cur_join)
+            updated.append("guildlog.join_msg")
+        if "leave_msg" in glpatch:
+            msg = str(glpatch["leave_msg"] or "").strip()[:500]
+            cur_leave = await gg.get_raw("leave", default={})
+            if not isinstance(cur_leave, dict):
+                cur_leave = {}
+            cur_leave["msg"] = msg
+            await gg.set_raw("leave", value=cur_leave)
+            updated.append("guildlog.leave_msg")
+
     return updated
 
 
@@ -816,6 +860,100 @@ async def get_guild_moderation_state(bot: Any, guild: Any) -> Dict[str, Any]:
         except Exception:
             pass
 
+    ibl = _get_cog(bot, "InviteBlocklist")
+    invite_blocklist_state: Dict[str, Any] = {"loaded": ibl is not None}
+    if ibl is not None and hasattr(ibl, "config"):
+        try:
+            ib = await ibl.config.guild(guild).all()
+            invite_blocklist_state = {
+                "loaded": True,
+                "all_invites": bool(ib.get("all_invites", False)),
+                "blacklist": [str(int(x)) for x in (ib.get("blacklist") or []) if x],
+                "whitelist": [str(int(x)) for x in (ib.get("whitelist") or []) if x],
+                "immunity_list": [str(int(x)) for x in (ib.get("immunity_list") or []) if x],
+            }
+        except Exception:
+            pass
+
+    ap = _get_cog(bot, "AntiPhishing")
+    antiphishing_state: Dict[str, Any] = {"loaded": ap is not None}
+    if ap is not None and hasattr(ap, "config"):
+        try:
+            apd = await ap.config.guild(guild).all()
+            antiphishing_state = {
+                "loaded": True,
+                "action": str(apd.get("action", "notify") or "notify"),
+                "log_channel": _str_id(apd.get("log_channel")),
+                "caught": int(apd.get("caught", 0) or 0),
+            }
+        except Exception:
+            pass
+
+    flt = _get_cog(bot, "Filter")
+    filter_state: Dict[str, Any] = {"loaded": flt is not None}
+    if flt is not None and hasattr(flt, "config"):
+        try:
+            fd = await flt.config.guild(guild).all()
+            filter_state = {
+                "loaded": True,
+                "words": [str(w) for w in (fd.get("filter") or [])],
+                "filterban_count": int(fd.get("filterban_count", 0) or 0),
+                "filterban_time": int(fd.get("filterban_time", 0) or 0),
+                "filter_names": bool(fd.get("filter_names", False)),
+                "filter_default_name": str(fd.get("filter_default_name", "John Doe") or "John Doe"),
+            }
+        except Exception:
+            pass
+
+    mutes = _get_cog(bot, "Mutes")
+    mutes_state: Dict[str, Any] = {"loaded": mutes is not None}
+    if mutes is not None and hasattr(mutes, "config"):
+        try:
+            md = await mutes.config.guild(guild).all()
+            mutes_state = {
+                "loaded": True,
+                "mute_role": _str_id(md.get("mute_role")),
+                "notification_channel": _str_id(md.get("notification_channel")),
+                "default_time": int(md.get("default_time", 0) or 0),
+                "dm": bool(md.get("dm", False)),
+                "show_mod": bool(md.get("show_mod", False)),
+            }
+        except Exception:
+            pass
+
+    mod_cog = _get_cog(bot, "Mod")
+    mod_state: Dict[str, Any] = {"loaded": mod_cog is not None}
+    if mod_cog is not None and hasattr(mod_cog, "config"):
+        try:
+            modd = await mod_cog.config.guild(guild).all()
+            mod_state = {
+                "loaded": True,
+                "respect_hierarchy": bool(modd.get("respect_hierarchy", True)),
+                "delete_repeats": int(modd.get("delete_repeats", -1)),
+                "delete_delay": int(modd.get("delete_delay", -1)),
+                "dm_on_kickban": bool(modd.get("dm_on_kickban", False)),
+                "require_reason": bool(modd.get("require_reason", False)),
+                "default_tempban_duration": int(modd.get("default_tempban_duration", 86400) or 86400),
+                "track_nicknames": bool(modd.get("track_nicknames", True)),
+            }
+        except Exception:
+            pass
+
+    ad = _get_cog(bot, "AutoDelete")
+    autodelete_state: Dict[str, Any] = {"loaded": ad is not None}
+    if ad is not None and hasattr(ad, "config"):
+        try:
+            add = await ad.config.guild(guild).all()
+            raw_chs = add.get("channels") if isinstance(add.get("channels"), dict) else {}
+            autodelete_state = {
+                "loaded": True,
+                "log_channel": _str_id(add.get("log_channel")),
+                "ignore": [str(int(x)) for x in (add.get("ignore") or []) if x],
+                "channels": {str(k): int(v) for k, v in raw_chs.items()},
+            }
+        except Exception:
+            pass
+
     cases, total_cases = await _safe_get_cases(bot, guild, limit=40)
 
     return {
@@ -825,6 +963,12 @@ async def get_guild_moderation_state(bot: Any, guild: Any) -> Dict[str, Any]:
         "urlscan": urlscan_state,
         "banmessage": banmsg_state,
         "sabmutemessage": mutemsg_state,
+        "invite_blocklist": invite_blocklist_state,
+        "antiphishing": antiphishing_state,
+        "filter": filter_state,
+        "mutes": mutes_state,
+        "mod": mod_state,
+        "autodelete": autodelete_state,
         "cases": cases,
         "total_cases": total_cases,
         **serialize_guild_directory(guild),
@@ -982,6 +1126,164 @@ async def patch_guild_moderation_state(bot: Any, guild: Any, body: Any) -> List[
                 await gg.set_raw(bk, value=validate_bool(mpatch[bk], field=f"sabmutemessage.{bk}"))
                 updated.append(f"sabmutemessage.{bk}")
 
+    if "invite_blocklist" in body:
+        ibl = _get_cog(bot, "InviteBlocklist")
+        if ibl is None or not hasattr(ibl, "config"):
+            raise ValidationError("InviteBlocklist cog is not loaded.")
+        ipatch = body["invite_blocklist"]
+        if not isinstance(ipatch, dict):
+            raise ValidationError("Field 'invite_blocklist' must be an object.")
+        gg = ibl.config.guild(guild)
+        if "all_invites" in ipatch:
+            await gg.set_raw("all_invites", value=validate_bool(ipatch["all_invites"], field="invite_blocklist.all_invites"))
+            updated.append("invite_blocklist.all_invites")
+        for lf in ("blacklist", "whitelist", "immunity_list"):
+            if lf in ipatch:
+                raw_l = ipatch[lf]
+                if not isinstance(raw_l, list) or len(raw_l) > 200:
+                    raise ValidationError(f"invite_blocklist.{lf} must be a list of <= 200 IDs.")
+                cleaned = []
+                for item in raw_l:
+                    try:
+                        val = int(str(item).strip())
+                        if val > 0 and val not in cleaned:
+                            cleaned.append(val)
+                    except ValueError as exc:
+                        raise ValidationError(f"Invalid ID '{item}' in invite_blocklist.{lf}.") from exc
+                await gg.set_raw(lf, value=cleaned)
+                updated.append(f"invite_blocklist.{lf}")
+
+    if "antiphishing" in body:
+        ap = _get_cog(bot, "AntiPhishing")
+        if ap is None or not hasattr(ap, "config"):
+            raise ValidationError("AntiPhishing cog is not loaded.")
+        apatch = body["antiphishing"]
+        if not isinstance(apatch, dict):
+            raise ValidationError("Field 'antiphishing' must be an object.")
+        gg = ap.config.guild(guild)
+        if "action" in apatch:
+            act = str(apatch["action"] or "").strip().lower()
+            if act not in {"ignore", "notify", "delete", "kick", "ban", "timeout"}:
+                raise ValidationError(f"Invalid antiphishing action '{act}'.")
+            await gg.set_raw("action", value=act)
+            updated.append("antiphishing.action")
+        if "log_channel" in apatch:
+            cid = validate_channel_id(guild, apatch["log_channel"], field="antiphishing.log_channel", allow_none=True)
+            await gg.set_raw("log_channel", value=cid)
+            updated.append("antiphishing.log_channel")
+
+    if "filter" in body:
+        flt = _get_cog(bot, "Filter")
+        if flt is None or not hasattr(flt, "config"):
+            raise ValidationError("Filter cog is not loaded.")
+        fpatch = body["filter"]
+        if not isinstance(fpatch, dict):
+            raise ValidationError("Field 'filter' must be an object.")
+        gg = flt.config.guild(guild)
+        if "words" in fpatch:
+            raw_w = fpatch["words"]
+            if not isinstance(raw_w, list) or len(raw_w) > 500:
+                raise ValidationError("filter.words must be a list of <= 500 words.")
+            words: List[str] = []
+            for w in raw_w:
+                s = str(w).strip().lower()
+                if s and len(s) <= 80 and s not in words:
+                    words.append(s)
+            await gg.set_raw("filter", value=words)
+            # Clear Red Filter pattern_cache for this guild
+            pc = getattr(flt, "pattern_cache", None)
+            if isinstance(pc, dict):
+                gid = int(guild.id)
+                for keyset in list(pc.keys()):
+                    if isinstance(keyset, tuple) and len(keyset) >= 1 and keyset[0] == gid:
+                        pc.pop(keyset, None)
+            updated.append("filter.words")
+        if "filterban_count" in fpatch:
+            await gg.set_raw("filterban_count", value=validate_int_range(fpatch["filterban_count"], field="filter.filterban_count", lo=0, hi=50))
+            updated.append("filter.filterban_count")
+        if "filterban_time" in fpatch:
+            await gg.set_raw("filterban_time", value=validate_int_range(fpatch["filterban_time"], field="filter.filterban_time", lo=0, hi=86400))
+            updated.append("filter.filterban_time")
+        if "filter_names" in fpatch:
+            await gg.set_raw("filter_names", value=validate_bool(fpatch["filter_names"], field="filter.filter_names"))
+            updated.append("filter.filter_names")
+        if "filter_default_name" in fpatch:
+            nm = str(fpatch["filter_default_name"] or "John Doe").strip()[:32]
+            if not nm:
+                raise ValidationError("filter.filter_default_name cannot be empty.")
+            await gg.set_raw("filter_default_name", value=nm)
+            updated.append("filter.filter_default_name")
+
+    if "mutes" in body:
+        mutes = _get_cog(bot, "Mutes")
+        if mutes is None or not hasattr(mutes, "config"):
+            raise ValidationError("Mutes cog is not loaded.")
+        mp = body["mutes"]
+        if not isinstance(mp, dict):
+            raise ValidationError("Field 'mutes' must be an object.")
+        gg = mutes.config.guild(guild)
+        if "mute_role" in mp:
+            await gg.set_raw("mute_role", value=validate_role_id(guild, mp["mute_role"], field="mutes.mute_role", allow_none=True))
+            updated.append("mutes.mute_role")
+        if "notification_channel" in mp:
+            await gg.set_raw("notification_channel", value=validate_channel_id(guild, mp["notification_channel"], field="mutes.notification_channel", allow_none=True))
+            updated.append("mutes.notification_channel")
+        if "default_time" in mp:
+            await gg.set_raw("default_time", value=validate_int_range(mp["default_time"], field="mutes.default_time", lo=0, hi=2419200))
+            updated.append("mutes.default_time")
+        for bk in ("dm", "show_mod"):
+            if bk in mp:
+                await gg.set_raw(bk, value=validate_bool(mp[bk], field=f"mutes.{bk}"))
+                updated.append(f"mutes.{bk}")
+
+    if "mod" in body:
+        mod_cog = _get_cog(bot, "Mod")
+        if mod_cog is None or not hasattr(mod_cog, "config"):
+            raise ValidationError("Mod cog is not loaded.")
+        mp = body["mod"]
+        if not isinstance(mp, dict):
+            raise ValidationError("Field 'mod' must be an object.")
+        gg = mod_cog.config.guild(guild)
+        for bk in ("respect_hierarchy", "dm_on_kickban", "require_reason", "track_nicknames"):
+            if bk in mp:
+                await gg.set_raw(bk, value=validate_bool(mp[bk], field=f"mod.{bk}"))
+                updated.append(f"mod.{bk}")
+        if "delete_repeats" in mp:
+            await gg.set_raw("delete_repeats", value=validate_int_range(mp["delete_repeats"], field="mod.delete_repeats", lo=-1, hi=20))
+            updated.append("mod.delete_repeats")
+        if "delete_delay" in mp:
+            await gg.set_raw("delete_delay", value=validate_int_range(mp["delete_delay"], field="mod.delete_delay", lo=-1, hi=600))
+            updated.append("mod.delete_delay")
+        if "default_tempban_duration" in mp:
+            await gg.set_raw("default_tempban_duration", value=validate_int_range(mp["default_tempban_duration"], field="mod.default_tempban_duration", lo=60, hi=31536000))
+            updated.append("mod.default_tempban_duration")
+
+    if "autodelete" in body:
+        ad = _get_cog(bot, "AutoDelete")
+        if ad is None or not hasattr(ad, "config"):
+            raise ValidationError("AutoDelete cog is not loaded.")
+        ap = body["autodelete"]
+        if not isinstance(ap, dict):
+            raise ValidationError("Field 'autodelete' must be an object.")
+        gg = ad.config.guild(guild)
+        if "log_channel" in ap:
+            await gg.set_raw("log_channel", value=validate_channel_id(guild, ap["log_channel"], field="autodelete.log_channel", allow_none=True))
+            updated.append("autodelete.log_channel")
+        if "ignore" in ap:
+            raw_ig = ap["ignore"]
+            if not isinstance(raw_ig, list) or len(raw_ig) > 200:
+                raise ValidationError("autodelete.ignore must be a list of <= 200 IDs.")
+            cleaned = []
+            for item in raw_ig:
+                try:
+                    val = int(str(item).strip())
+                    if val > 0 and val not in cleaned:
+                        cleaned.append(val)
+                except ValueError as exc:
+                    raise ValidationError(f"Invalid ID '{item}' in autodelete.ignore.") from exc
+            await gg.set_raw("ignore", value=cleaned)
+            updated.append("autodelete.ignore")
+
     return updated
 
 
@@ -1104,6 +1406,45 @@ async def get_guild_community_state(bot: Any, guild: Any) -> Dict[str, Any]:
                 "ignore_commands": bool(getattr(trig, "ignore_commands", False)),
             })
 
+    rep = _get_cog(bot, "Reports")
+    reports_state: Dict[str, Any] = {"loaded": rep is not None}
+    if rep is not None and hasattr(rep, "config"):
+        try:
+            rd = await rep.config.guild(guild).all()
+            reports_state = {
+                "loaded": True,
+                "active": bool(rd.get("active", False)),
+                "output_channel": _str_id(rd.get("output_channel")),
+                "next_ticket": int(rd.get("next_ticket", 1) or 1),
+            }
+        except Exception:
+            pass
+
+    ar = _get_cog(bot, "AutoRoom")
+    autoroom_state: Dict[str, Any] = {"loaded": ar is not None}
+    if ar is not None and hasattr(ar, "config"):
+        try:
+            ard = await ar.config.guild(guild).all()
+            autoroom_state = {
+                "loaded": True,
+                "admin_access": bool(ard.get("admin_access", True)),
+                "mod_access": bool(ard.get("mod_access", False)),
+            }
+        except Exception:
+            pass
+
+    mp = _get_cog(bot, "MessagePinner")
+    pinner_state: Dict[str, Any] = {"loaded": mp is not None}
+    if mp is not None and hasattr(mp, "settings"):
+        try:
+            mpd = await mp.settings.guild(guild).all()
+            pinner_state = {
+                "loaded": True,
+                "cycle_pins": bool(mpd.get("cycle_pins", False)),
+            }
+        except Exception:
+            pass
+
     return {
         "guild_id": str(guild.id),
         "linkfixer": linkfixer_state,
@@ -1118,6 +1459,9 @@ async def get_guild_community_state(bot: Any, guild: Any) -> Dict[str, Any]:
         },
         "tags": {"loaded": tags_cog is not None, "items": tags_list},
         "retrigger": {"loaded": retrig_cog is not None, "items": triggers_list},
+        "reports": reports_state,
+        "autoroom": autoroom_state,
+        "message_pinner": pinner_state,
         **serialize_guild_directory(guild),
     }
 
@@ -1351,6 +1695,46 @@ async def patch_guild_community_state(bot: Any, guild: Any, body: Any, *, actor_
                     trig.enabled = flag
                 trig_list[trig.name] = await trig.to_json()
                 updated.append(f"retrigger.{tname}")
+
+    if "reports" in body:
+        rep = _get_cog(bot, "Reports")
+        if rep is None or not hasattr(rep, "config"):
+            raise ValidationError("Reports cog is not loaded.")
+        rpatch = body["reports"]
+        if not isinstance(rpatch, dict):
+            raise ValidationError("Field 'reports' must be an object.")
+        gg = rep.config.guild(guild)
+        if "active" in rpatch:
+            await gg.set_raw("active", value=validate_bool(rpatch["active"], field="reports.active"))
+            updated.append("reports.active")
+        if "output_channel" in rpatch:
+            cid = validate_channel_id(guild, rpatch["output_channel"], field="reports.output_channel", allow_none=True)
+            await gg.set_raw("output_channel", value=cid)
+            updated.append("reports.output_channel")
+
+    if "autoroom" in body:
+        ar = _get_cog(bot, "AutoRoom")
+        if ar is None or not hasattr(ar, "config"):
+            raise ValidationError("AutoRoom cog is not loaded.")
+        apatch = body["autoroom"]
+        if not isinstance(apatch, dict):
+            raise ValidationError("Field 'autoroom' must be an object.")
+        gg = ar.config.guild(guild)
+        for bk in ("admin_access", "mod_access"):
+            if bk in apatch:
+                await gg.set_raw(bk, value=validate_bool(apatch[bk], field=f"autoroom.{bk}"))
+                updated.append(f"autoroom.{bk}")
+
+    if "message_pinner" in body:
+        mp = _get_cog(bot, "MessagePinner")
+        if mp is None or not hasattr(mp, "settings"):
+            raise ValidationError("MessagePinner cog is not loaded.")
+        mpatch = body["message_pinner"]
+        if not isinstance(mpatch, dict):
+            raise ValidationError("Field 'message_pinner' must be an object.")
+        if "cycle_pins" in mpatch:
+            await mp.settings.guild(guild).set_raw("cycle_pins", value=validate_bool(mpatch["cycle_pins"], field="message_pinner.cycle_pins"))
+            updated.append("message_pinner.cycle_pins")
 
     return updated
 
