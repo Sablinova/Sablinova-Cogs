@@ -381,6 +381,17 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
             )
             assert r_bad.status == 400, f"Expected 400 for {forbidden_payload}, got {r_bad.status}"
 
+        # Admin cannot see or edit owner-only access/whitelist settings
+        assert "whitelist_users" not in set_json["values"]
+        assert "whitelist_users" not in set_json["effective_values"]
+        r_adm_owner_key = await client.patch(
+            f"/guilds/{guild.id}/settings",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"whitelist_roles": ["1294601384028672501"]},
+        )
+        assert r_adm_owner_key.status == 400
+
         # Valid partial update persists directly into SabbyCore config and preserves 64-bit snowflakes
         r_ok = await client.patch(
             f"/guilds/{guild.id}/settings",
@@ -390,7 +401,6 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
                 "websearch_enabled": False,
                 "trigger_mode": "active_chat",
                 "conversation_linger_timeout": 90,
-                "whitelist_roles": ["1294601384028672501"],
                 "debug_channel_id": "1483085095995965483",
             },
         )
@@ -400,11 +410,22 @@ async def test_guild_permissions_whitelist_and_csrf_enforced(tmp_path):
         assert stores[guild.id]["websearch_enabled"] is False
         assert stores[guild.id]["trigger_mode"] == "active_chat"
         assert stores[guild.id]["conversation_linger_timeout"] == 90
-        assert stores[guild.id]["whitelist_roles"] == [1294601384028672501]
         assert stores[guild.id]["debug_channel_id"] == 1483085095995965483
         assert ok_json["values"]["debug_channel_id"] == "1483085095995965483"
         assert ok_json["effective_values"]["debug_channel_id"] == "1483085095995965483"
-        assert ok_json["effective_values"]["whitelist_roles"] == ["1294601384028672501"]
+
+        # Bot owner CAN update owner-only whitelist_roles
+        cog.bot.is_owner = AsyncMock(return_value=True)
+        r_own_ok = await client.patch(
+            f"/guilds/{guild.id}/settings",
+            cookies=adm_cookies,
+            headers=adm_headers,
+            json={"whitelist_roles": ["1294601384028672501"]},
+        )
+        assert r_own_ok.status == 200
+        own_json = await r_own_ok.json()
+        assert stores[guild.id]["whitelist_roles"] == [1294601384028672501]
+        assert own_json["effective_values"]["whitelist_roles"] == ["1294601384028672501"]
 
 
 @pytest.mark.asyncio

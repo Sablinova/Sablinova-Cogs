@@ -911,8 +911,9 @@ def build_app(cog: Any) -> web.Application:
             ) from exc
 
     async def handle_get_guild_settings(request: web.Request) -> web.Response:
-        _sess, guild = await _require_guild_access(request, write=False)
+        sess, guild = await _require_guild_access(request, write=False)
         guild_id = int(guild.id)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
 
         sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
         if sc is None or not hasattr(sc, "config_manager"):
@@ -922,8 +923,8 @@ def build_app(cog: Any) -> web.Application:
         raw_guild_cfg = await cm.config.guild(guild).all()
         effective_cfg = await cm.get_effective_config(guild_id=guild_id)
 
-        values = serialize_settings_values(raw_guild_cfg)
-        effective = serialize_settings_values(effective_cfg)
+        values = serialize_settings_values(raw_guild_cfg, include_owner=is_owner)
+        effective = serialize_settings_values(effective_cfg, include_owner=is_owner)
         directory = serialize_guild_directory(guild)
 
         return web.json_response({
@@ -933,10 +934,10 @@ def build_app(cog: Any) -> web.Application:
                 "icon_url": _guild_icon_url(guild),
                 "member_count": int(getattr(guild, "member_count", 0) or 0),
             },
-            "editable_keys": list(EDITABLE_GUILD_KEYS.keys()),
+            "editable_keys": [k for k, s in EDITABLE_GUILD_KEYS.items() if is_owner or not s.owner_only],
             "values": values,
             "effective_values": effective,
-            "schema": serialize_schema(),
+            "schema": serialize_schema(include_owner=is_owner),
             "channels": directory["channels"],
             "roles": directory["roles"],
         })
@@ -944,6 +945,7 @@ def build_app(cog: Any) -> web.Application:
     async def handle_patch_guild_settings(request: web.Request) -> web.Response:
         sess, guild = await _require_guild_access(request, write=True)
         guild_id = int(guild.id)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
 
         sc = cog.bot.get_cog("SabbyCore") if hasattr(cog.bot, "get_cog") else None
         if sc is None or not hasattr(sc, "config_manager"):
@@ -952,7 +954,7 @@ def build_app(cog: Any) -> web.Application:
         body = await _read_json_body(request)
 
         try:
-            validated = validate_guild_settings_patch(body, guild)
+            validated = validate_guild_settings_patch(body, guild, is_owner=is_owner)
         except ValidationError as verr:
             return web.json_response({"error": str(verr)}, status=400)
 
@@ -975,8 +977,8 @@ def build_app(cog: Any) -> web.Application:
         return web.json_response({
             "ok": True,
             "updated": sorted(validated.keys()),
-            "values": serialize_settings_values(updated_raw),
-            "effective_values": serialize_settings_values(effective_cfg),
+            "values": serialize_settings_values(updated_raw, include_owner=is_owner),
+            "effective_values": serialize_settings_values(effective_cfg, include_owner=is_owner),
         })
 
     async def handle_get_guild_overview(request: web.Request) -> web.Response:
