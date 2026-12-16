@@ -944,7 +944,7 @@ async def test_owner_bot_profile_settings_and_cog_lifecycle(tmp_path):
         assert r_set.status == 200
         assert bot._prefixes == ["-", "!"]
         assert sc_state["model"] == "claude-sonnet-4"
-        assert sc_state["thinking_mode"] is True
+        assert sc_state["thinking_mode"] == "keep"
 
         # Cog lifecycle: sabbyweb self-unload/reload blocked; valid load/unload/reload works
         r_self_unload = await client.post("/owner/cogs/sabbyweb/unload", cookies=owner_cookies, headers=owner_headers)

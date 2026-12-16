@@ -320,10 +320,10 @@ async def get_owner_bot_state(bot: Any) -> Dict[str, Any]:
             "primary_model": mod_cfg.get("model"),
             "backup_models": list(backups or []),
             "streaming": bool(mod_cfg.get("streaming", False)),
-            "thinking_mode": bool(mod_cfg.get("thinking_mode", False)),
+            "thinking_mode": str(eff.get("thinking_mode", mod_cfg.get("thinking_mode", "strip")) or "strip"),
             "temperature": float(mod_cfg.get("temperature", eff.get("temperature", 0.7)) or 0.7),
             "max_tokens": int(mod_cfg.get("max_tokens", eff.get("max_tokens", 2048)) or 2048),
-            "trigger_mode": str(eff.get("trigger_mode", "mention") or "mention"),
+            "trigger_mode": str(eff.get("trigger_mode", "mention_reply") or "mention_reply"),
             "restricted_mode": bool(eff.get("restricted_mode", False)),
             "free_only": bool(eff.get("free_only", False)),
             "websearch_enabled": bool(ws_cfg.get("enabled", False)),
@@ -492,7 +492,14 @@ async def patch_owner_bot_settings(
         if "streaming" in sc_patch and hasattr(cm, "set_streaming"):
             await cm.set_streaming(bool(sc_patch["streaming"]))
         if "thinking_mode" in sc_patch and hasattr(cm, "set_thinking_mode"):
-            await cm.set_thinking_mode(bool(sc_patch["thinking_mode"]))
+            raw_tm = sc_patch["thinking_mode"]
+            if isinstance(raw_tm, bool):
+                clean_think = "keep" if raw_tm else "strip"
+            else:
+                clean_think = str(raw_tm or "strip").strip().lower()
+                if clean_think not in {"strip", "spoiler", "keep", "debug_channel"}:
+                    raise OwnerValidationError("Invalid thinking_mode (use strip, spoiler, keep, or debug_channel).")
+            await cm.set_thinking_mode(clean_think)
         if "restricted_mode" in sc_patch and hasattr(cm, "set_restricted_mode"):
             await cm.set_restricted_mode(bool(sc_patch["restricted_mode"]))
         if "free_only" in sc_patch and hasattr(cm, "set_free_only"):
@@ -514,8 +521,12 @@ async def patch_owner_bot_settings(
 
         if "trigger_mode" in sc_patch and hasattr(cm, "set_trigger_mode"):
             tm = str(sc_patch["trigger_mode"]).strip().lower()
-            if tm not in {"always", "mention", "keyword", "disabled"}:
-                raise OwnerValidationError("Invalid trigger_mode.")
+            if tm in {"always", "auto", "active", "active_chat"}:
+                tm = "active_chat"
+            elif tm in {"mention", "mention_reply"}:
+                tm = "mention_reply"
+            else:
+                raise OwnerValidationError("Invalid trigger_mode (use mention_reply or active_chat).")
             await cm.set_trigger_mode(tm, scope="global")
 
         if sc_patch.get("clear_cooldowns"):
