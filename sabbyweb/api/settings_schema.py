@@ -24,6 +24,7 @@ class FieldSpec:
     min_val: Optional[int] = None
     max_val: Optional[int] = None
     nullable: bool = True
+    owner_only: bool = False
 
 
 EDITABLE_GUILD_KEYS: Dict[str, FieldSpec] = {
@@ -96,18 +97,21 @@ EDITABLE_GUILD_KEYS: Dict[str, FieldSpec] = {
         label="Restrict to whitelist",
         section="access",
         description="Only allow whitelisted roles and users to talk to Sabby in this server.",
+        owner_only=True,
     ),
     "whitelist_roles": FieldSpec(
         kind="role_list",
         label="Allowed roles",
         section="access",
         description="Roles permitted when restricted mode or whitelist name-triggers are active.",
+        owner_only=True,
     ),
     "whitelist_users": FieldSpec(
         kind="user_list",
         label="Allowed user IDs",
         section="access",
         description="Individual user IDs permitted under whitelist access.",
+        owner_only=True,
     ),
     "voice_enabled": FieldSpec(
         kind="bool",
@@ -124,9 +128,11 @@ EDITABLE_GUILD_KEYS: Dict[str, FieldSpec] = {
 }
 
 
-def serialize_schema() -> List[Dict[str, Any]]:
+def serialize_schema(*, include_owner: bool = False) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for key, spec in EDITABLE_GUILD_KEYS.items():
+        if spec.owner_only and not include_owner:
+            continue
         out.append({
             "key": key,
             "kind": spec.kind,
@@ -137,11 +143,12 @@ def serialize_schema() -> List[Dict[str, Any]]:
             "min": spec.min_val,
             "max": spec.max_val,
             "nullable": spec.nullable,
+            "owner_only": spec.owner_only,
         })
     return out
 
 
-def validate_guild_settings_patch(payload: Any, guild: Any) -> Dict[str, Any]:
+def validate_guild_settings_patch(payload: Any, guild: Any, *, is_owner: bool = False) -> Dict[str, Any]:
     """
     Validates a partial guild settings update strictly against EDITABLE_GUILD_KEYS.
     Returns normalized {key: validated_value} or raises ValidationError.
@@ -152,6 +159,10 @@ def validate_guild_settings_patch(payload: Any, guild: Any) -> Dict[str, Any]:
     disallowed = [k for k in payload.keys() if k not in EDITABLE_GUILD_KEYS]
     if disallowed:
         raise ValidationError(f"Disallowed or unknown setting key(s): {', '.join(sorted(map(str, disallowed)))}")
+
+    owner_blocked = [k for k in payload.keys() if EDITABLE_GUILD_KEYS[k].owner_only and not is_owner]
+    if owner_blocked:
+        raise ValidationError(f"Owner-only setting key(s): {', '.join(sorted(map(str, owner_blocked)))}")
 
     guild_role_ids = {int(r.id) for r in getattr(guild, "roles", []) or []}
     guild_channel_ids = {int(c.id) for c in getattr(guild, "text_channels", []) or []}
@@ -235,7 +246,7 @@ def validate_guild_settings_patch(payload: Any, guild: Any) -> Dict[str, Any]:
     return validated
 
 
-def serialize_settings_values(raw: Dict[str, Any]) -> Dict[str, Any]:
+def serialize_settings_values(raw: Dict[str, Any], *, include_owner: bool = False) -> Dict[str, Any]:
     """
     Serializes EDITABLE_GUILD_KEYS for JSON responses.
     Converts 64-bit Discord snowflakes (channel/role/user IDs) to strings so JavaScript
@@ -243,6 +254,8 @@ def serialize_settings_values(raw: Dict[str, Any]) -> Dict[str, Any]:
     """
     out: Dict[str, Any] = {}
     for key, spec in EDITABLE_GUILD_KEYS.items():
+        if spec.owner_only and not include_owner:
+            continue
         val = raw.get(key)
         if val is None:
             out[key] = None
