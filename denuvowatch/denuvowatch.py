@@ -662,12 +662,14 @@ class ListView(discord.ui.View):
         games: list,
         embed_color: discord.Color,
         max_games: int = 100,
+        show_denuvo: bool = True,
         timeout: float = 60.0
     ):
         super().__init__(timeout=timeout)
         self.ctx = ctx
         self.games = games
         self.embed_color = embed_color
+        self.show_denuvo = show_denuvo
         self.max_games = max_games
         self.page = 0
         self.page_size = 25
@@ -704,7 +706,7 @@ class ListView(discord.ui.View):
 
         lines = []
         for appid_str, info in slice_:
-            icon = "⚠️" if info.get("denuvo") else "✅"
+            icon = ("⚠️" if info.get("denuvo") else "✅") if self.show_denuvo else "🎮"
             build = (
                 f" • build `{info['build_id']}`"
                 if info.get("build_id") and not info.get("coming_soon")
@@ -713,9 +715,10 @@ class ListView(discord.ui.View):
             lines.append(f"{icon} **{info.get('name', 'Unknown')}** `{appid_str}`{build}")
 
         embed.description = "\n".join(lines)
-        embed.set_footer(
-            text=f"Page {page + 1}/{self.total_pages} • ⚠️ = has Denuvo   ✅ = no Denuvo"
-        )
+        footer = f"Page {page + 1}/{self.total_pages}"
+        if self.show_denuvo:
+            footer += " • ⚠️ = has Denuvo   ✅ = no Denuvo"
+        embed.set_footer(text=footer)
         return embed
 
     def _get_or_build(self, page: int) -> discord.Embed:
@@ -806,6 +809,7 @@ class DenuvoWatch(commands.Cog):
         self.config.register_global(
             games={},      # master store: appid -> snapshot (shared across guilds)
             history={},    # master build history: appid -> {build_id: {...}}
+            dcheck_allowed_users=[],   # user IDs allowed to dcheck unwatched games
         )
         self.config.register_guild(
             watched_appids=[],      # this guild's watchlist — references into `games`
@@ -813,6 +817,7 @@ class DenuvoWatch(commands.Cog):
             notify_user_id=None,
             notify_role_id=None,
             mirror_guild_id=None,   # when set, this guild reads another guild's watchlist (read-only)
+            denuvo_mode=True,       # False = plain game tracker, no Denuvo info shown or announced
         )
         self.session = aiohttp.ClientSession() # Added session
         self._startup_task: Optional[asyncio.Task] = None
@@ -865,22 +870,6 @@ class DenuvoWatch(commands.Cog):
     async def _startup_sequence(self):
         await self.bot.wait_until_red_ready()
         games = await self.config.games()
-        # One-time migration: legacy free-text release_date -> release_label,
-        # kept only for upcoming games that don't have an exact date.
-        migrated = False
-        for g in games.values():
-            if "release_date" in g:
-                label = g.pop("release_date")
-                if (
-                    label
-                    and g.get("coming_soon")
-                    and not exact_release_ts(g)
-                    and str(label).strip().lower() not in _NO_DATE_LABELS
-                ):
-                    g["release_label"] = str(label).strip()
-                migrated = True
-        if migrated:
-            await self._save_games(games)
         if games:
             print("[DenuvoWatch] Running startup forcecheck…")
             await self.check_games_internal(full_refresh=True)
@@ -912,6 +901,12 @@ class DenuvoWatch(commands.Cog):
     async def _save_history(self, history: dict):
         await self.config.history.set(history)
 
+    async def _can_check_unlisted(self, user) -> bool:
+        """Owners and explicitly allowed user IDs may dcheck unwatched games."""
+        if await self.bot.is_owner(user):
+            return True
+        return user.id in await self.config.dcheck_allowed_users()
+
     def _mention_from(self, gconf: dict) -> str:
         role_id = gconf.get("notify_role_id")
         if role_id:
@@ -920,6 +915,23 @@ class DenuvoWatch(commands.Cog):
         if user_id:
             return f"<@{user_id}>"
         return ""
+
+    async def _denuvo_enabled(self, guild) -> bool:
+        """Denuvo mode for `guild`; a mirroring guild follows its source's setting."""
+        if guild is None:
+            return True
+        source_id = await self.config.guild(guild).mirror_guild_id() or guild.id
+        return await self.config.guild_from_id(source_id).denuvo_mode()
+
+    @staticmethod
+    def _strip_denuvo(embed: discord.Embed) -> discord.Embed:
+        """Copy of an embed without the Denuvo field or DenuvoWatch branding."""
+        data = embed.to_dict()
+        data["fields"] = [f for f in data.get("fields", []) if f.get("name") != "Denuvo"]
+        footer = data.get("footer")
+        if footer and footer.get("text"):
+            footer["text"] = footer["text"].replace("DenuvoWatch", "GameWatch")
+        return discord.Embed.from_dict(data)
 
     async def _watchers_for(self, appid_str: str) -> dict:
         """Guild configs ({guild_id: conf}) that currently watch this appid."""
@@ -930,11 +942,17 @@ class DenuvoWatch(commands.Cog):
             if appid_str in (gconf.get("watched_appids") or [])
         }
 
-    async def _dispatch_change(self, appid_str: str, embed, *, mention: bool = False):
+    async def _dispatch_change(self, appid_str: str, embed, *, mention: bool = False, denuvo_only: bool = False):
         """Send an embed to every guild watching `appid_str`, each to its own
-        notify channel (pinging that guild's role/user when `mention` is set)."""
+        notify channel (pinging that guild's role/user when `mention` is set).
+        Guilds with denuvo_mode off skip `denuvo_only` embeds and get a
+        Denuvo-free copy of everything else."""
         allowed = discord.AllowedMentions(users=True, roles=True)
+        plain_embed = None
         for gid, gconf in (await self._watchers_for(appid_str)).items():
+            denuvo_on = gconf.get("denuvo_mode", True)
+            if denuvo_only and not denuvo_on:
+                continue
             channel_id = gconf.get("notify_channel_id")
             if not channel_id:
                 continue
@@ -942,9 +960,14 @@ class DenuvoWatch(commands.Cog):
             if channel is None:
                 print(f"[DenuvoWatch][WARN] notify channel {channel_id} for guild {gid} not found.")
                 continue
+            out = embed
+            if not denuvo_on:
+                if plain_embed is None:
+                    plain_embed = self._strip_denuvo(embed)
+                out = plain_embed
             content = self._mention_from(gconf) if mention else None
             try:
-                await channel.send(content=content, embed=embed, allowed_mentions=allowed)
+                await channel.send(content=content, embed=out, allowed_mentions=allowed)
             except Exception as e:
                 print(f"[DenuvoWatch][WARN] dispatch to guild {gid} failed: {e}")
 
@@ -1029,7 +1052,9 @@ class DenuvoWatch(commands.Cog):
 
                 change_type = "denuvo_removed" if (old_denuvo and not expected_new_value) else "denuvo_added"
                 await self._dispatch_change(
-                    appid_str, build_denuvo_embed(appid, change_type, old_snapshot, new_snapshot)
+                    appid_str,
+                    build_denuvo_embed(appid, change_type, old_snapshot, new_snapshot),
+                    denuvo_only=True,
                 )
 
                 games[appid_str]["denuvo"] = expected_new_value
@@ -1441,7 +1466,8 @@ class DenuvoWatch(commands.Cog):
             description=f"**[{entry['name']}](https://store.steampowered.com/app/{appid}/)**",
             color=discord.Color.blurple()
         )
-        embed.add_field(name="Denuvo", value="⚠️ Yes" if entry.get("denuvo") else "✅ No", inline=True)
+        if await self._denuvo_enabled(guild):
+            embed.add_field(name="Denuvo", value="⚠️ Yes" if entry.get("denuvo") else "✅ No", inline=True)
         embed.add_field(name="Build ID", value=f"`{entry['build_id']}`" if entry.get("build_id") else "Unknown", inline=True)
         embed.add_field(name="Watchlist", value=f"{len(watched)}/{MAX_GAMES} games", inline=True)
         if entry.get("advance_access_ts"):
@@ -1715,6 +1741,7 @@ class DenuvoWatch(commands.Cog):
             return
 
         games = sorted(games_dict.items(), key=lambda x: x[1].get("name", "").lower())
+        show_denuvo = await self._denuvo_enabled(ctx.guild)
 
         if len(games) <= 25:
             embed = discord.Embed(
@@ -1723,15 +1750,16 @@ class DenuvoWatch(commands.Cog):
             )
             lines = []
             for appid_str, info in games:
-                icon = "⚠️" if info.get("denuvo") else "✅"
+                icon = ("⚠️" if info.get("denuvo") else "✅") if show_denuvo else "🎮"
                 build = f" • build `{info['build_id']}`" if info.get("build_id") and not info.get("coming_soon") else ""
                 lines.append(f"{icon} **{info['name']}** `{appid_str}`{build}")
             embed.description = "\n".join(lines)
-            embed.set_footer(text="⚠️ = has Denuvo    ✅ = no Denuvo")
+            if show_denuvo:
+                embed.set_footer(text="⚠️ = has Denuvo    ✅ = no Denuvo")
             await ctx.send(embed=embed)
             return
 
-        view = ListView(ctx, games, discord.Color.blurple())
+        view = ListView(ctx, games, discord.Color.blurple(), show_denuvo=show_denuvo)
         msg = await ctx.send(embed=view.build_embed(), view=view)
         view.message = msg
 
@@ -1771,8 +1799,8 @@ class DenuvoWatch(commands.Cog):
             in_watchlist = str(appid) in games
             stored = games.get(str(appid), {})
 
-            if not in_watchlist and not await self.bot.is_owner(ctx.author):
-                await ctx.send("❌ Only owners can check games that aren't on the watchlist.")
+            if not in_watchlist and not await self._can_check_unlisted(ctx.author):
+                await ctx.send("❌ You don't have permission to check games that aren't on the watchlist.")
                 return
 
             if in_watchlist:
@@ -1807,7 +1835,8 @@ class DenuvoWatch(commands.Cog):
         )
 
         is_coming_soon = snapshot.get("coming_soon")
-        embed.add_field(name="Denuvo", value="⚠️ Yes" if snapshot["denuvo"] else "✅ No", inline=True)
+        if await self._denuvo_enabled(ctx.guild):
+            embed.add_field(name="Denuvo", value="⚠️ Yes" if snapshot["denuvo"] else "✅ No", inline=True)
         if not is_coming_soon:
             embed.add_field(name="Build ID", value=f"`{snapshot['build_id']}`" if snapshot["build_id"] else "Unknown", inline=True)
         embed.add_field(name="Watchlist", value="👁️ Watching" if in_watchlist else "➕ Use `dadd`", inline=True)
@@ -1832,7 +1861,54 @@ class DenuvoWatch(commands.Cog):
 
     @dcheck.autocomplete("query")
     async def dcheck_query_autocomplete(self, interaction: discord.Interaction, current: str):
-        return await self._game_name_autocomplete(interaction, current)
+        current = current.strip()
+        choices = []
+        seen = set()
+
+        # 1) Watchlist matches first (value = stored name, as before)
+        guild = interaction.guild
+        if guild is not None:
+            try:
+                guild_games = await self._guild_games(guild)
+            except Exception:
+                guild_games = {}
+            cl = current.lower()
+            for appid_str, info in guild_games.items():
+                name = info.get("name", "")
+                if cl in name.lower():
+                    choices.append(discord.app_commands.Choice(name=name[:100], value=name[:100]))
+                    seen.add(appid_str)
+
+        # 2) Steam search for unwatched games, only for permitted users
+        if (
+            len(choices) < 25
+            and len(current) >= 3
+            and not current.isdigit()
+            and await self._can_check_unlisted(interaction.user)
+        ):
+            key = current.lower()
+            now = time.monotonic()
+            cached = self._dadd_search_cache.get(key)
+            if cached and (now - cached[0]) < self._dadd_search_cache_ttl:
+                results = cached[1]
+            else:
+                try:
+                    results = await asyncio.wait_for(
+                        self._run_in_pool(search_steam, current), timeout=2.5
+                    )
+                    self._dadd_search_cache[key] = (now, results)
+                except Exception:
+                    results = []
+            for r in results:
+                if str(r["appid"]) in seen:
+                    continue
+                choices.append(
+                    discord.app_commands.Choice(name=r["name"][:100], value=str(r["appid"]))
+                )
+                if len(choices) >= 25:
+                    break
+
+        return choices[:25]
 
     @commands.hybrid_command(name="dforcecheck")
     @owner_only()
@@ -2222,6 +2298,7 @@ class DenuvoWatch(commands.Cog):
         embed.add_field(name="Notify User", value=f"<@{user_id}>" if user_id else "Not set", inline=True)
         embed.add_field(name="Notify Role", value=f"<@&{role_id}>" if role_id else "Not set", inline=True)
         embed.add_field(name="Watchlist", value=f"{len(watched)}/{MAX_GAMES} games", inline=True)
+        embed.add_field(name="Denuvo Mode", value="On" if await self._denuvo_enabled(ctx.guild) else "Off", inline=True)
         await ctx.send(embed=embed)
 
     @denuvowatch.command(name="channel", with_app_command=False)
@@ -2250,3 +2327,83 @@ class DenuvoWatch(commands.Cog):
             return
         await self.config.guild(ctx.guild).notify_user_id.set(user.id if user else None)
         await ctx.send(f"✅ Notify user set to {user.mention}." if user else "✅ Notify user cleared.")
+
+    @denuvowatch.command(name="denuvomode", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_denuvomode(self, ctx: commands.Context, state: Optional[bool] = None):
+        """Turn Denuvo info on/off for this server (off = plain game tracker).
+
+        `denuvowatch denuvomode on` / `off`; no argument shows the current state.
+        A mirroring server follows its source server's setting.
+        """
+        if not await self._require_guild(ctx):
+            return
+        mirror = await self.config.guild(ctx.guild).mirror_guild_id()
+        if mirror:
+            current = await self._denuvo_enabled(ctx.guild)
+            await ctx.send(
+                f"🔗 This server is mirroring `{mirror}` and follows its Denuvo mode "
+                f"(currently **{'on' if current else 'off'}**). "
+                f"Change it on that server, or run `dmirror off` first."
+            )
+            return
+        if state is None:
+            current = await self.config.guild(ctx.guild).denuvo_mode()
+            await ctx.send(f"Denuvo mode is currently **{'on' if current else 'off'}** for this server.")
+            return
+        await self.config.guild(ctx.guild).denuvo_mode.set(state)
+        if state:
+            await ctx.send("✅ Denuvo mode **on**. Denuvo status is shown and status changes are announced.")
+        else:
+            await ctx.send("✅ Denuvo mode **off**. This server now acts as a plain game tracker.")
+
+    @denuvowatch.command(name="checkaccess", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_checkaccess(
+        self,
+        ctx: commands.Context,
+        action: Literal["add", "remove", "list"],
+        user: Optional[discord.User] = None,
+    ):
+        """Manage who can use dcheck on games not on the watchlist.
+
+        `denuvowatch checkaccess add @user`
+        `denuvowatch checkaccess remove @user`
+        `denuvowatch checkaccess list`
+
+        A mention, user ID or username all work.
+        """
+        no_pings = discord.AllowedMentions.none()
+        async with self.config.dcheck_allowed_users() as allowed:
+            if action == "list":
+                if not allowed:
+                    await ctx.send("📭 No users have extra dcheck access.")
+                else:
+                    await ctx.send(
+                        "👥 Allowed users:\n" + "\n".join(f"<@{u}> (`{u}`)" for u in allowed),
+                        allowed_mentions=no_pings,
+                    )
+                return
+
+            if user is None:
+                await ctx.send("❌ Mention a user or provide a user ID.")
+                return
+
+            if action == "add":
+                if user.id in allowed:
+                    await ctx.send(f"ℹ️ {user.mention} already has access.", allowed_mentions=no_pings)
+                    return
+                allowed.append(user.id)
+                await ctx.send(
+                    f"✅ Granted dcheck access to {user.mention} (`{user.id}`).",
+                    allowed_mentions=no_pings,
+                )
+            else:
+                if user.id not in allowed:
+                    await ctx.send(f"ℹ️ {user.mention} doesn't have access.", allowed_mentions=no_pings)
+                    return
+                allowed.remove(user.id)
+                await ctx.send(
+                    f"🗑️ Revoked dcheck access for {user.mention} (`{user.id}`).",
+                    allowed_mentions=no_pings,
+                )
