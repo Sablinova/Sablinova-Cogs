@@ -1,0 +1,78 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  normalizeDepotKey,
+  removeLocalDepotKey,
+  setLocalDepotKey,
+} from "../src/steam/depotkeys.js";
+
+const KEY_A = "a".repeat(64);
+const KEY_B = "B".repeat(64);
+
+const tmpFile = () =>
+  path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dw-keys-")), "depotkeys.local.json");
+
+test("normalizeDepotKey validates and lowercases", () => {
+  assert.deepEqual(normalizeDepotKey(" 3717071 ", KEY_B), {
+    depotId: "3717071",
+    key: "b".repeat(64),
+  });
+  assert.throws(() => normalizeDepotKey("abc", KEY_A), /Depot id must be a number/);
+  assert.throws(() => normalizeDepotKey("3717071", "xyz"), /64 hex characters/);
+  assert.throws(() => normalizeDepotKey("3717071", KEY_A.slice(0, 63)), /64 hex characters/);
+});
+
+test("setLocalDepotKey creates the file, merges, and replaces atomically", () => {
+  const file = tmpFile();
+  const first = setLocalDepotKey(file, "3717071", KEY_B);
+  assert.deepEqual(first, {
+    depotId: "3717071",
+    key: "b".repeat(64),
+    replaced: false,
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    "3717071": "b".repeat(64),
+  });
+
+  setLocalDepotKey(file, "3717072", KEY_A);
+  const replaced = setLocalDepotKey(file, "3717071", KEY_A);
+  assert.equal(replaced.replaced, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    "3717071": KEY_A,
+    "3717072": KEY_A,
+  });
+  assert.equal(
+    fs.readdirSync(path.dirname(file)).some((name) => name.includes(".tmp-")),
+    false
+  );
+});
+
+test("setLocalDepotKey rejects an invalid local file instead of clobbering it", () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, "not json");
+  assert.throws(() => setLocalDepotKey(file, "3717071", KEY_A), /not valid JSON/);
+  assert.equal(fs.readFileSync(file, "utf8"), "not json");
+
+  fs.writeFileSync(file, "[]");
+  assert.throws(() => setLocalDepotKey(file, "3717071", KEY_A), /JSON object/);
+});
+
+test("removeLocalDepotKey removes only the requested depot", () => {
+  const file = tmpFile();
+  setLocalDepotKey(file, "3717071", KEY_A);
+  setLocalDepotKey(file, "3717072", KEY_B);
+
+  assert.deepEqual(removeLocalDepotKey(file, "3717071"), {
+    depotId: "3717071",
+    removed: true,
+  });
+  assert.equal(removeLocalDepotKey(file, "3717071").removed, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    "3717072": "b".repeat(64),
+  });
+  assert.throws(() => removeLocalDepotKey(file, "bad"), /Depot id must be a number/);
+});

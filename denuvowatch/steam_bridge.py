@@ -189,6 +189,28 @@ class SteamBridge:
         self.key_sources = list(body.get("sources") or [])
         return {str(k): bool(v) for k, v in (body.get("keys") or {}).items()}
 
+    async def set_depot_key(self, depot_id: str, key: str) -> dict:
+        """Save a 64-hex depot decryption key on the sidecar (applies live)."""
+        body = await self._request(
+            "POST",
+            "/keys",
+            json={"depot_id": str(depot_id), "key": key},
+            timeout=15,
+        )
+        self.key_sources = list(body.get("sources") or self.key_sources)
+        return body
+
+    async def remove_depot_key(self, depot_id: str) -> dict:
+        """Remove a locally saved depot decryption key from the sidecar."""
+        body = await self._request(
+            "DELETE",
+            "/keys",
+            params={"depot_id": str(depot_id)},
+            timeout=15,
+        )
+        self.key_sources = list(body.get("sources") or self.key_sources)
+        return body
+
 
 # ─── appinfo helpers ───────────────────────────────────────────────────────
 # Small readers for Steam's raw appinfo structure, used by the cog's depot

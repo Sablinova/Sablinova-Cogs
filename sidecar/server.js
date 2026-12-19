@@ -10,6 +10,8 @@
 //   GET  /appinfo?appids=730,570      raw PICS appinfo per app
 //   GET  /changes                     app ids Steam reported as changed
 //   GET  /keys?depots=731,732         which depots have a decryption key
+//   POST /keys                        save a {depot_id, key} to depotkeys.local.json
+//   DELETE /keys?depot_id=731         remove a locally saved depot key
 //   POST /diff                        download manifests and diff them
 //   POST /admin/restart               exit so the bot or service manager restarts us
 //
@@ -20,7 +22,12 @@ import path from "node:path";
 import fs from "node:fs";
 
 import { PicsClient } from "./src/steam/pics.js";
-import { loadDepotKeys, DEFAULT_DEPOT_KEYS_URL } from "./src/steam/depotkeys.js";
+import {
+  loadDepotKeys,
+  removeLocalDepotKey,
+  setLocalDepotKey,
+  DEFAULT_DEPOT_KEYS_URL,
+} from "./src/steam/depotkeys.js";
 import { ManifestProvider } from "./src/steam/provider.js";
 import { rawAppInfo } from "./src/rawappinfo.js";
 import { diffDepots } from "./src/diffdepots.js";
@@ -29,6 +36,7 @@ const HOST = process.env.SIDECAR_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.SIDECAR_PORT ?? 8731);
 const TOKEN = process.env.SIDECAR_TOKEN ?? "";
 const DATA_DIR = process.env.SIDECAR_DATA ?? path.join(process.cwd(), "data");
+const LOCAL_KEYS_FILE = path.join(DATA_DIR, "depotkeys.local.json");
 const PROVIDER_URL = process.env.MANIFEST_PROVIDER_URL ?? "https://gmrc.wudrm.com";
 const KEYS_URL = process.env.STEAM_DEPOT_KEYS_URL ?? DEFAULT_DEPOT_KEYS_URL;
 const MAX_BODY = 1_000_000;
@@ -128,11 +136,49 @@ async function handle(req, res, url) {
     return send(res, 200, { apps, connected: pics.connected });
   }
 
-  if (url.pathname === "/keys") {
+  if (url.pathname === "/keys" && req.method === "GET") {
     const depots = idList(url.searchParams.get("depots"));
     const have = {};
     for (const depot of depots) have[depot] = Boolean(depotKeys[depot]);
     return send(res, 200, { keys: have, sources: keySources });
+  }
+
+  if (url.pathname === "/keys" && req.method === "POST") {
+    const body = await readBody(req);
+    try {
+      const saved = setLocalDepotKey(LOCAL_KEYS_FILE, body.depot_id, body.key);
+      // Update the live lookup too, so the next diff decrypts without a restart.
+      depotKeys[saved.depotId] = saved.key;
+      const source = path.basename(LOCAL_KEYS_FILE);
+      if (!keySources.includes(source)) keySources.push(source);
+      log(`Depot key saved for ${saved.depotId} (${saved.replaced ? "replaced" : "new"})`);
+      return send(res, 200, {
+        ok: true,
+        depot_id: saved.depotId,
+        replaced: saved.replaced,
+        sources: keySources,
+      });
+    } catch (error) {
+      return send(res, 400, { error: error.message });
+    }
+  }
+
+  if (url.pathname === "/keys" && req.method === "DELETE") {
+    const depotId = url.searchParams.get("depot_id") ?? "";
+    try {
+      const removed = removeLocalDepotKey(LOCAL_KEYS_FILE, depotId);
+      // Drop the in-memory override; a remote/cache key (if any) takes over again.
+      delete depotKeys[removed.depotId];
+      if (removed.removed) log(`Local depot key removed for ${removed.depotId}`);
+      return send(res, 200, {
+        ok: true,
+        depot_id: removed.depotId,
+        removed: removed.removed,
+        sources: keySources,
+      });
+    } catch (error) {
+      return send(res, 400, { error: error.message });
+    }
   }
 
   if (url.pathname === "/diff" && req.method === "POST") {
@@ -193,7 +239,7 @@ async function main() {
   log(`Depot keys: loading (${KEYS_URL || "remote list disabled"})`);
   try {
     const loaded = await loadDepotKeys({
-      keysFile: path.join(DATA_DIR, "depotkeys.local.json"),
+      keysFile: LOCAL_KEYS_FILE,
       cacheFile: path.join(DATA_DIR, "depotkeys.json"),
       keysUrl: KEYS_URL,
       warn: log,

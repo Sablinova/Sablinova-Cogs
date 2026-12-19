@@ -10,8 +10,72 @@ import fs from "node:fs";
 import path from "node:path";
 
 const KEY_RE = /^[0-9a-f]{64}$/i;
+const DEPOT_ID_RE = /^\d{1,20}$/;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_DEPOT_KEYS_URL = "https://api.993499094.xyz/depotkeys.json";
+
+/** Validate and normalise a depot key pair. Throws a user-facing Error. */
+export function normalizeDepotKey(depotId, key) {
+  const id = String(depotId ?? "").trim();
+  const value = String(key ?? "").trim().toLowerCase();
+  if (!DEPOT_ID_RE.test(id)) throw new Error("Depot id must be a number");
+  if (!KEY_RE.test(value)) throw new Error("Depot key must be exactly 64 hex characters");
+  return { depotId: id, key: value };
+}
+
+/** Read a local {"<depotId>": "<hex>"} file, tolerating a missing file. */
+export function readLocalKeysFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (error) {
+    throw new Error(`${path.basename(filePath)} is not valid JSON: ${error.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${path.basename(filePath)} must contain a JSON object`);
+  }
+  return parsed;
+}
+
+function writeLocalKeysFile(filePath, keys) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(keys, null, 2)}\n`);
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // already gone
+    }
+    throw error;
+  }
+}
+
+/** Add/replace a key in the local file. Returns {depotId, key, replaced}. */
+export function setLocalDepotKey(filePath, depotId, key) {
+  const normalized = normalizeDepotKey(depotId, key);
+  const existing = readLocalKeysFile(filePath);
+  const replaced = Object.prototype.hasOwnProperty.call(existing, normalized.depotId);
+  existing[normalized.depotId] = normalized.key;
+  writeLocalKeysFile(filePath, existing);
+  return { ...normalized, replaced };
+}
+
+/** Remove a key from the local file. Returns {depotId, removed}. */
+export function removeLocalDepotKey(filePath, depotId) {
+  const id = String(depotId ?? "").trim();
+  if (!DEPOT_ID_RE.test(id)) throw new Error("Depot id must be a number");
+  const existing = readLocalKeysFile(filePath);
+  const removed = Object.prototype.hasOwnProperty.call(existing, id);
+  if (removed) {
+    delete existing[id];
+    writeLocalKeysFile(filePath, existing);
+  }
+  return { depotId: id, removed };
+}
 
 /** Keep only well-formed entries of a {"<depotId>": "<hex>"} object. */
 export function parseDepotKeysJson(parsed) {

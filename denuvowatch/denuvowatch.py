@@ -2273,8 +2273,8 @@ class DenuvoWatch(commands.Cog):
                 name="\u200b",
                 value=(
                     "-# Depots without a key still get correct file counts and sizes, "
-                    "but their paths show as `<encrypted:…>`. Add keys to "
-                    "`depotkeys.local.json` in the sidecar's data folder."
+                    "but their paths show as `<encrypted:…>`. Add keys with "
+                    "`denuvowatch depotkey add <depot_id> <64-hex key>` (owner only)."
                 ),
                 inline=False,
             )
@@ -2705,3 +2705,60 @@ class DenuvoWatch(commands.Cog):
         async with ctx.typing():
             ok, message = await self.sidecar.update_from_repo()
         await ctx.send(("✅ " if ok else "❌ ") + message)
+
+    # ── depot decryption keys (owner only) ────────────────────────────────
+    @denuvowatch.group(name="depotkey", invoke_without_command=True, with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depotkey(self, ctx: commands.Context):
+        """Add a 64-hex decryption key for depots whose filenames are encrypted."""
+        prefix = ctx.clean_prefix
+        await ctx.send(
+            "**Depot decryption keys** (owner only)\n"
+            f"`{prefix}denuvowatch depotkey add <depot_id> <64-hex key>`\n"
+            f"`{prefix}denuvowatch depotkey remove <depot_id>`\n"
+            "Saved keys apply immediately (no sidecar restart). Check locked "
+            "depots for a game with `dkeys <game>`."
+        )
+
+    @denuvowatch_depotkey.command(name="add", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depotkey_add(self, ctx: commands.Context, depot_id: str, key: str):
+        """Save or replace a depot's 64-hex decryption key."""
+        depot_id = depot_id.strip()
+        key = key.strip().lower()
+        if not depot_id.isdigit():
+            await ctx.send("❌ Depot ID must be a number (for example `3717071`).")
+            return
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            await ctx.send("❌ Depot key must be exactly 64 hex characters.")
+            return
+        async with ctx.typing():
+            try:
+                result = await self.steam.set_depot_key(depot_id, key)
+            except SidecarUnavailable as e:
+                await ctx.send(f"❌ Could not save depot key: `{e}`")
+                return
+        verb = "Replaced" if result.get("replaced") else "Saved"
+        await ctx.send(
+            f"✅ {verb} depot key for `{depot_id}`. Future changelists will show "
+            "real file names for this depot."
+        )
+
+    @denuvowatch_depotkey.command(name="remove", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depotkey_remove(self, ctx: commands.Context, depot_id: str):
+        """Remove a locally saved depot decryption key."""
+        depot_id = depot_id.strip()
+        if not depot_id.isdigit():
+            await ctx.send("❌ Depot ID must be a number (for example `3717071`).")
+            return
+        async with ctx.typing():
+            try:
+                result = await self.steam.remove_depot_key(depot_id)
+            except SidecarUnavailable as e:
+                await ctx.send(f"❌ Could not remove depot key: `{e}`")
+                return
+        if result.get("removed"):
+            await ctx.send(f"🗑️ Removed local depot key for `{depot_id}`.")
+        else:
+            await ctx.send(f"ℹ️ No local depot key stored for `{depot_id}`.")
