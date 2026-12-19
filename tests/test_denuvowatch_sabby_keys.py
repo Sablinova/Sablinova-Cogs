@@ -3,6 +3,8 @@ import asyncio
 from denuvowatch import sabby_keys
 from denuvowatch.sabby_keys import (
     SabbyCoreKeySource,
+    key_source_group,
+    key_source_label,
     normalize_depot_keys,
     redact_secrets,
     sync_app_depot_keys,
@@ -43,14 +45,16 @@ class _FakeSteam:
         }
         self.status_calls = []
         self.saved = []
+        self.saved_sources = []
 
     async def keys_status(self, depot_ids):
         ids = [str(d) for d in depot_ids]
         self.status_calls.append(ids)
         return {d: bool(self.known.get(d, False)) for d in ids}
 
-    async def set_depot_keys(self, keys):
+    async def set_depot_keys(self, keys, source=None):
         self.saved.append(dict(keys))
+        self.saved_sources.append(source)
         for depot in keys:
             self.known[depot] = True
         return dict(self.save_result)
@@ -194,6 +198,18 @@ def test_sync_app_depot_keys_saves_missing_keys_and_reports_counts():
     assert summary["still_missing"] == []
     assert source.calls == [2161700]
     assert steam.saved == [{"3717071": KEY_A, "3717072": KEY_B}]
+    assert steam.saved_sources == ["SabbyCore (Sigma/Hubcap)"]
+
+
+def test_key_source_labels_group_origins_for_display():
+    assert key_source_group("SabbyCore (Sigma/Hubcap)") == "SabbyCore"
+    assert key_source_group("manual (owner)") == "manual"
+    assert key_source_group("public list (cached)") == "public list"
+    assert key_source_group("env (STEAM_DEPOT_KEYS)") == "env"
+    assert key_source_group("local file (origin unknown)") == "local file"
+    assert key_source_group(None) == "unknown"
+    assert key_source_label("  line\nbreak  ") == "line break"
+    assert key_source_label("") == "unknown"
 
 
 def test_sync_app_depot_keys_preserves_existing_keys_and_skips_fetch_when_all_known():
@@ -251,5 +267,60 @@ def test_steam_bridge_set_depot_keys_posts_atomic_batch():
     assert url == "http://127.0.0.1:8731/keys"
     assert kwargs["headers"] == {"x-sidecar-token": "tok"}
     assert kwargs["json"] == {
-        "keys": {"3717071": "a" * 64, "3717072": "b" + "c" * 63}
+        "keys": {"3717071": "a" * 64, "3717072": "b" + "c" * 63},
+        "source": "SabbyCore (Sigma/Hubcap)",
+    }
+
+
+class _FakeKeyInfoResp(_FakeResp):
+    async def json(self, content_type=None):
+        return {
+            "ok": True,
+            "keys": {"3717071": True, "3717072": False},
+            "details": {
+                "3717071": {"has_key": True, "source": "SabbyCore (Sigma/Hubcap)"},
+                "3717072": {"has_key": False, "source": None},
+            },
+            "sources": ["depotkeys.local.json", "depotkeys.json (cache)"],
+        }
+
+
+class _FakeKeyInfoSession(_FakeSession):
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return _FakeKeyInfoResp()
+
+
+def test_steam_bridge_keys_info_returns_sources_and_keys_status_still_works():
+    session = _FakeKeyInfoSession()
+    bridge = SteamBridge(session, base_url="http://127.0.0.1:8731", token="tok")
+
+    async def run():
+        info = await bridge.keys_info(["3717071", "3717072"])
+        status = await bridge.keys_status(["3717071", "3717072"])
+        return info, status
+
+    info, status = asyncio.run(run())
+    assert info == {
+        "3717071": {"has_key": True, "source": "SabbyCore (Sigma/Hubcap)"},
+        "3717072": {"has_key": False, "source": None},
+    }
+    assert status == {"3717071": True, "3717072": False}
+    assert len(session.calls) == 2
+    method, url, kwargs = session.calls[0]
+    assert method == "GET"
+    assert url == "http://127.0.0.1:8731/keys"
+    assert kwargs["params"] == {"depots": "3717071,3717072"}
+
+
+def test_steam_bridge_set_depot_key_sends_manual_source():
+    session = _FakeSession()
+    bridge = SteamBridge(session, base_url="http://127.0.0.1:8731", token="tok")
+    asyncio.run(bridge.set_depot_key("3717071", KEY_A))
+    method, url, kwargs = session.calls[0]
+    assert method == "POST"
+    assert kwargs["json"] == {
+        "depot_id": "3717071",
+        "key": KEY_A,
+        "source": "manual (owner)",
     }

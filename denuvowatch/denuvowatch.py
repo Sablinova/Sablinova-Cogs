@@ -18,7 +18,13 @@ import threading
 
 from .steam_bridge import SteamBridge, SidecarUnavailable, build_of, depots_of, dlc_ids
 from .sidecar_ctl import SidecarSupervisor
-from .sabby_keys import SabbyCoreKeySource, redact_secrets, sync_app_depot_keys
+from .sabby_keys import (
+    SabbyCoreKeySource,
+    key_source_group,
+    key_source_label,
+    redact_secrets,
+    sync_app_depot_keys,
+)
 from . import steam_files as sf
 
 
@@ -2255,13 +2261,21 @@ class DenuvoWatch(commands.Cog):
         return await self._game_name_autocomplete(interaction, current)
 
     @commands.hybrid_command(name="dkeys")
-    @discord.app_commands.describe(query="Game name or AppID")
-    async def dkeys(self, ctx: commands.Context, *, query: str):
-        """Show which tracked depots have a decryption key (for readable filenames)."""
+    @discord.app_commands.describe(
+        query="Game name or AppID (leave empty to list the whole watchlist)"
+    )
+    async def dkeys(self, ctx: commands.Context, *, query: Optional[str] = None):
+        """Show depot-key coverage and where each key came from."""
         if not await self._require_guild(ctx):
             return
-        query = query.strip("\"' \t\r\n")
         games = await self._guild_games(ctx.guild)
+        if not games:
+            await ctx.send("📭 This server's watchlist is empty. Use `dadd` to add games.")
+            return
+        query = (query or "").strip("\"' \t\r\n")
+        if not query:
+            await self._dkeys_overview(ctx, games)
+            return
 
         appid = None
         if query.isdigit() and query in games:
@@ -2285,11 +2299,13 @@ class DenuvoWatch(commands.Cog):
         auto_note = ""
         async with ctx.typing():
             try:
-                known = await self.steam.keys_status(manifests.keys())
+                key_info = await self.steam.keys_info(manifests.keys())
             except Exception as e:
                 await ctx.send(f"❌ Could not ask the sidecar about depot keys: `{e}`")
                 return
-            if not all(known.get(str(d), False) for d in manifests):
+            if not all(
+                (key_info.get(str(d)) or {}).get("has_key", False) for d in manifests
+            ):
                 try:
                     sync = await self._sync_depot_keys(appid, manifests.keys())
                 except Exception as e:
@@ -2301,27 +2317,52 @@ class DenuvoWatch(commands.Cog):
                             + (f" ({sync.get('source')})" if sync.get("source") else "")
                         )
                         try:
-                            known = await self.steam.keys_status(manifests.keys())
+                            key_info = await self.steam.keys_info(manifests.keys())
                         except Exception:
                             pass
                     elif sync.get("error"):
                         auto_note = f"ℹ️ Auto-fetch: {sync['error']}"
             lines, have = [], 0
+            source_counts: dict[str, int] = {}
             for depot_id in sorted(
                 manifests, key=lambda d: -int(info.get("depot_sizes", {}).get(d, 0) or 0)
             ):
-                has_key = known.get(str(depot_id), False)
-                have += 1 if has_key else 0
+                entry = key_info.get(str(depot_id)) or {}
+                has_key = bool(entry.get("has_key"))
                 size = info.get("depot_sizes", {}).get(depot_id)
                 size_str = f" • `{format_size(int(size))}`" if size else ""
-                lines.append(f"{'🔓' if has_key else '🔒'} Depot `{depot_id}`{size_str}")
+                if has_key:
+                    have += 1
+                    group = key_source_group(entry.get("source"))
+                    source_counts[group] = source_counts.get(group, 0) + 1
+                    source_str = f" — via {key_source_label(entry.get('source'))}"
+                else:
+                    source_str = " — no key"
+                lines.append(
+                    f"{'🔓' if has_key else '🔒'} Depot `{depot_id}`{size_str}{source_str}"
+                )
 
         embed = discord.Embed(
             title=f"🔑 Depot Keys — {info['name']}",
             description="\n".join(lines)[:4096],
             color=discord.Color.green() if have == len(manifests) else discord.Color.orange(),
         )
-        embed.add_field(name="Keys Available", value=f"{have}/{len(manifests)} tracked depots", inline=True)
+        embed.add_field(
+            name="Keys Available",
+            value=f"{have}/{len(manifests)} tracked depots",
+            inline=True,
+        )
+        if source_counts:
+            embed.add_field(
+                name="Key Sources",
+                value="\n".join(
+                    f"{group}: `{count}`"
+                    for group, count in sorted(
+                        source_counts.items(), key=lambda item: (-item[1], item[0])
+                    )
+                )[:1024],
+                inline=True,
+            )
         if auto_note:
             embed.add_field(name="Auto-fetch", value=auto_note[:1024], inline=False)
         if have < len(manifests):
@@ -2337,6 +2378,107 @@ class DenuvoWatch(commands.Cog):
             )
         embed.set_footer(text=f"AppID {appid} • DenuvoWatch")
         await ctx.send(embed=embed)
+
+    async def _dkeys_overview(self, ctx: commands.Context, games: dict) -> None:
+        """List depot-key coverage and key origins for every watched game."""
+        depot_ids = sorted(
+            {
+                str(depot)
+                for info in games.values()
+                for depot in (info.get("manifests") or {})
+                if str(depot).isdigit()
+            }
+        )
+        async with ctx.typing():
+            try:
+                key_info = await self.steam.keys_info(depot_ids) if depot_ids else {}
+            except Exception as e:
+                await ctx.send(f"❌ Could not ask the sidecar about depot keys: `{e}`")
+                return
+
+        lines: list[str] = []
+        with_any = 0
+        with_data = 0
+        complete = 0
+        for appid_str, info in sorted(
+            games.items(),
+            key=lambda item: (str(item[1].get("name") or "").lower(), item[0]),
+        ):
+            name = info.get("name") or f"App `{appid_str}`"
+            manifests = info.get("manifests") or {}
+            depots = [str(d) for d in manifests]
+            if not depots:
+                lines.append(
+                    f"⚪ **{name}** (`{appid_str}`) — no depot data (`dforcecheck`)"
+                )
+                continue
+            with_data += 1
+            present = 0
+            groups: dict[str, int] = {}
+            for depot in depots:
+                entry = key_info.get(depot) or {}
+                if not entry.get("has_key"):
+                    continue
+                present += 1
+                group = key_source_group(entry.get("source"))
+                groups[group] = groups.get(group, 0) + 1
+            if present == len(depots):
+                icon = "✅"
+                complete += 1
+            elif present:
+                icon = "⚠️"
+            else:
+                icon = "❌"
+            if present:
+                with_any += 1
+                sources = ", ".join(
+                    f"{group} ×{count}"
+                    for group, count in sorted(
+                        groups.items(), key=lambda item: (-item[1], item[0])
+                    )
+                )
+            else:
+                sources = "no keys yet"
+            lines.append(
+                f"{icon} **{name}** (`{appid_str}`) — {present}/{len(depots)} keys — {sources}"
+            )
+
+        header = f"{with_any}/{len(games)} watched games have at least one depot key"
+        if with_data:
+            header += f"; {complete}/{with_data} have every tracked depot covered."
+        else:
+            header += "."
+        chunks: list[list[str]] = []
+        current = [header]
+        size = len(header)
+        for line in lines:
+            if len(current) > 1 and size + 1 + len(line) > 3500:
+                chunks.append(current)
+                current = []
+                size = 0
+            current.append(line)
+            size += 1 + len(line)
+        if current:
+            chunks.append(current)
+
+        if with_data and complete == with_data:
+            color = discord.Color.green()
+        elif with_any:
+            color = discord.Color.orange()
+        else:
+            color = discord.Color.red()
+        total_chunks = len(chunks)
+        for index, chunk in enumerate(chunks, 1):
+            embed = discord.Embed(
+                title="🔑 Watchlist Depot Keys"
+                + (f" ({index}/{total_chunks})" if total_chunks > 1 else ""),
+                description="\n".join(chunk)[:4096],
+                color=color,
+            )
+            embed.set_footer(
+                text="Use `dkeys <game or AppID>` for per-depot sources and auto-fetch"
+            )
+            await ctx.send(embed=embed)
 
     @dkeys.autocomplete("query")
     async def dkeys_query_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -2779,8 +2921,9 @@ class DenuvoWatch(commands.Cog):
             f"`{prefix}denuvowatch depotkey add <depot_id> <64-hex key>`\n"
             f"`{prefix}denuvowatch depotkey remove <depot_id>`\n"
             "Missing keys are auto-fetched from the co-installed SabbyCore cog when "
-            "depot changes are detected. Manual keys override automatic ones. Check "
-            "a game with `dkeys <game>`."
+            "depot changes are detected. Manual keys override automatic ones.\n"
+            f"`{prefix}dkeys` — key coverage + sources for the whole watchlist\n"
+            f"`{prefix}dkeys <game or AppID>` — per-depot key status and source"
         )
 
     @denuvowatch_depotkey.command(name="sync", with_app_command=False)

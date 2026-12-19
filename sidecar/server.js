@@ -9,9 +9,10 @@
 //   GET  /health                      is Steam connected?
 //   GET  /appinfo?appids=730,570      raw PICS appinfo per app
 //   GET  /changes                     app ids Steam reported as changed
-//   GET  /keys?depots=731,732         which depots have a decryption key
+//   GET  /keys?depots=731,732         key status per depot, with source labels
 //   POST /keys                        save {depot_id, key} or {keys: {id: key}}
-//                                     to depotkeys.local.json (batch is atomic)
+//                                     to depotkeys.local.json (batch is atomic);
+//                                     optional source records where a key came from
 //   DELETE /keys?depot_id=731         remove a locally saved depot key
 //   POST /diff                        download manifests and diff them
 //   POST /admin/restart               exit so the bot or service manager restarts us
@@ -26,9 +27,14 @@ import { PicsClient } from "./src/steam/pics.js";
 import {
   loadDepotKeys,
   normalizeDepotKey,
+  readKeyOrigins,
+  readLocalKeysFile,
+  removeKeyOrigin,
   removeLocalDepotKey,
+  sanitizeKeyOrigin,
   setLocalDepotKey,
   setLocalDepotKeys,
+  updateKeyOrigins,
   DEFAULT_DEPOT_KEYS_URL,
 } from "./src/steam/depotkeys.js";
 import { ManifestProvider } from "./src/steam/provider.js";
@@ -40,6 +46,7 @@ const PORT = Number(process.env.SIDECAR_PORT ?? 8731);
 const TOKEN = process.env.SIDECAR_TOKEN ?? "";
 const DATA_DIR = process.env.SIDECAR_DATA ?? path.join(process.cwd(), "data");
 const LOCAL_KEYS_FILE = path.join(DATA_DIR, "depotkeys.local.json");
+const KEY_ORIGINS_FILE = path.join(DATA_DIR, "depotkeys.origins.json");
 const PROVIDER_URL = process.env.MANIFEST_PROVIDER_URL ?? "https://gmrc.wudrm.com";
 const KEYS_URL = process.env.STEAM_DEPOT_KEYS_URL ?? DEFAULT_DEPOT_KEYS_URL;
 const MAX_BODY = 1_000_000;
@@ -51,6 +58,9 @@ const STARTED_AT = new Date().toISOString();
 const pics = new PicsClient({ log });
 const provider = new ManifestProvider(PROVIDER_URL);
 let depotKeys = {};
+let keyLayerOf = () => null;
+let remoteKeySource = null;
+let keyOrigins = {};
 let keySources = [];
 let lastChangeNumber = 0;
 
@@ -71,6 +81,40 @@ function send(res, status, body) {
 function authorised(req) {
   if (!TOKEN) return true;
   return (req.headers["x-sidecar-token"] ?? "") === TOKEN;
+}
+
+function remoteKeyLabel() {
+  if (remoteKeySource === "cache") return "public list (cached)";
+  if (remoteKeySource === "remote") return "public list";
+  if (remoteKeySource === "stale cache") return "public list (stale cache)";
+  return "public list";
+}
+
+function describeDepotKey(depotId) {
+  const id = String(depotId ?? "").trim();
+  if (!depotKeys[id]) return { has_key: false, source: null };
+  if (keyOrigins[id]) return { has_key: true, source: keyOrigins[id] };
+  const layer = keyLayerOf(id);
+  if (layer === "env") return { has_key: true, source: "env (STEAM_DEPOT_KEYS)" };
+  if (layer === "file") return { has_key: true, source: "local file (origin unknown)" };
+  return { has_key: true, source: remoteKeyLabel() };
+}
+
+function rememberOrigins(keys, origin) {
+  const label = sanitizeKeyOrigin(origin, "local file");
+  const entries = {};
+  for (const [depotId, key] of Object.entries(keys ?? {})) {
+    const normalized = normalizeDepotKey(depotId, key);
+    entries[normalized.depotId] = label;
+  }
+  try {
+    updateKeyOrigins(KEY_ORIGINS_FILE, entries, label);
+  } catch (error) {
+    log(`Could not save depot key origins: ${error.message}`);
+  }
+  for (const [depotId, savedLabel] of Object.entries(entries)) {
+    keyOrigins[depotId] = savedLabel;
+  }
 }
 
 function readBody(req) {
@@ -142,13 +186,18 @@ async function handle(req, res, url) {
   if (url.pathname === "/keys" && req.method === "GET") {
     const depots = idList(url.searchParams.get("depots"));
     const have = {};
-    for (const depot of depots) have[depot] = Boolean(depotKeys[depot]);
-    return send(res, 200, { keys: have, sources: keySources });
+    const details = {};
+    for (const depot of depots) {
+      details[depot] = describeDepotKey(depot);
+      have[depot] = details[depot].has_key;
+    }
+    return send(res, 200, { keys: have, details, sources: keySources });
   }
 
   if (url.pathname === "/keys" && req.method === "POST") {
     const body = await readBody(req);
     const source = path.basename(LOCAL_KEYS_FILE);
+    const origin = sanitizeKeyOrigin(body.source, "local file");
     if (body.keys && typeof body.keys === "object" && !Array.isArray(body.keys)) {
       try {
         const saved = setLocalDepotKeys(LOCAL_KEYS_FILE, body.keys);
@@ -157,10 +206,11 @@ async function handle(req, res, url) {
           const normalized = normalizeDepotKey(depotId, key);
           depotKeys[normalized.depotId] = normalized.key;
         }
+        rememberOrigins(body.keys, origin);
         if (!keySources.includes(source)) keySources.push(source);
         log(
           `Depot keys saved: ${saved.added} added, ${saved.replaced} replaced, ` +
-            `${saved.unchanged} unchanged`
+            `${saved.unchanged} unchanged (${origin})`
         );
         return send(res, 200, {
           ok: true,
@@ -175,8 +225,11 @@ async function handle(req, res, url) {
       const saved = setLocalDepotKey(LOCAL_KEYS_FILE, body.depot_id, body.key);
       // Update the live lookup too, so the next diff decrypts without a restart.
       depotKeys[saved.depotId] = saved.key;
+      rememberOrigins({ [saved.depotId]: saved.key }, origin);
       if (!keySources.includes(source)) keySources.push(source);
-      log(`Depot key saved for ${saved.depotId} (${saved.replaced ? "replaced" : "new"})`);
+      log(
+        `Depot key saved for ${saved.depotId} (${saved.replaced ? "replaced" : "new"}, ${origin})`
+      );
       return send(res, 200, {
         ok: true,
         depot_id: saved.depotId,
@@ -194,6 +247,12 @@ async function handle(req, res, url) {
       const removed = removeLocalDepotKey(LOCAL_KEYS_FILE, depotId);
       // Drop the in-memory override; a remote/cache key (if any) takes over again.
       delete depotKeys[removed.depotId];
+      delete keyOrigins[removed.depotId];
+      try {
+        removeKeyOrigin(KEY_ORIGINS_FILE, removed.depotId);
+      } catch (error) {
+        log(`Could not remove depot key origin: ${error.message}`);
+      }
       if (removed.removed) log(`Local depot key removed for ${removed.depotId}`);
       return send(res, 200, {
         ok: true,
@@ -270,7 +329,20 @@ async function main() {
       warn: log,
     });
     depotKeys = loaded.keys;
+    keyLayerOf = loaded.layerOf || (() => null);
+    remoteKeySource = loaded.remoteSource ?? null;
     keySources = loaded.sources;
+    try {
+      const localKeys = readLocalKeysFile(LOCAL_KEYS_FILE);
+      const storedOrigins = readKeyOrigins(KEY_ORIGINS_FILE);
+      keyOrigins = {};
+      for (const depotId of Object.keys(localKeys)) {
+        if (storedOrigins[depotId]) keyOrigins[depotId] = storedOrigins[depotId];
+      }
+    } catch (error) {
+      keyOrigins = {};
+      log(`Depot key origins unavailable: ${error.message}`);
+    }
     log(`Depot keys ready: ${keySources.join(", ") || "none"}`);
   } catch (error) {
     log(`Depot keys unavailable: ${error.message}`);

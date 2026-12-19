@@ -12,7 +12,7 @@ Endpoints used:
     GET  /health                    is Steam connected?
     GET  /appinfo?appids=730,570    raw PICS appinfo per app
     GET  /changes                   app ids Steam reported as changed
-    GET  /keys?depots=731,732       which depots have a decryption key
+    GET  /keys?depots=731,732       key status per depot, with source labels
     POST /keys                      save depot decryption key(s) live
     DELETE /keys                    remove a locally saved depot key
     POST /diff                      download manifests and diff them
@@ -180,29 +180,58 @@ class SteamBridge:
         """Ask the sidecar to exit so its service manager (or the cog) restarts it."""
         return await self._request("POST", "/admin/restart", timeout=10)
 
-    async def keys_status(self, depot_ids: Iterable) -> dict:
-        """``{depot_id: bool}`` - whether a decryption key is known."""
-        ids = [str(d) for d in depot_ids if str(d).isdigit()]
-        if not ids:
-            return {}
+    async def _keys_info_batch(self, ids: list[str]) -> dict:
         body = await self._request(
             "GET", "/keys", params={"depots": ",".join(ids)}, timeout=30
         )
         self.key_sources = list(body.get("sources") or [])
-        return {str(k): bool(v) for k, v in (body.get("keys") or {}).items()}
+        keys = body.get("keys") or {}
+        details = body.get("details") or {}
+        out: dict[str, dict] = {}
+        for depot in ids:
+            entry = details.get(depot) if isinstance(details, dict) else None
+            if isinstance(entry, dict):
+                has_key = bool(entry.get("has_key", keys.get(depot, False)))
+                source = entry.get("source")
+                source_text = str(source).strip() if source else None
+            else:
+                has_key = bool(keys.get(depot, False))
+                source_text = None
+            out[depot] = {"has_key": has_key, "source": source_text or None}
+        return out
 
-    async def set_depot_key(self, depot_id: str, key: str) -> dict:
+    async def keys_info(self, depot_ids: Iterable) -> dict:
+        """``{depot_id: {"has_key": bool, "source": str|None}}`` for each depot."""
+        ids = list(dict.fromkeys(str(d) for d in depot_ids if str(d).isdigit()))
+        if not ids:
+            return {}
+        out: dict[str, dict] = {}
+        # Keep URLs comfortably short for large watchlists.
+        for start in range(0, len(ids), 200):
+            out.update(await self._keys_info_batch(ids[start : start + 200]))
+        return out
+
+    async def keys_status(self, depot_ids: Iterable) -> dict:
+        """``{depot_id: bool}`` - whether a decryption key is known."""
+        info = await self.keys_info(depot_ids)
+        return {depot: bool(entry.get("has_key")) for depot, entry in info.items()}
+
+    async def set_depot_key(
+        self, depot_id: str, key: str, source: str = "manual (owner)"
+    ) -> dict:
         """Save a 64-hex depot decryption key on the sidecar (applies live)."""
         body = await self._request(
             "POST",
             "/keys",
-            json={"depot_id": str(depot_id), "key": key},
+            json={"depot_id": str(depot_id), "key": key, "source": source},
             timeout=15,
         )
         self.key_sources = list(body.get("sources") or self.key_sources)
         return body
 
-    async def set_depot_keys(self, keys: dict) -> dict:
+    async def set_depot_keys(
+        self, keys: dict, source: str = "SabbyCore (Sigma/Hubcap)"
+    ) -> dict:
         """Save several 64-hex depot keys in one atomic sidecar write."""
         payload = {
             str(depot_id).strip(): str(key).strip().lower()
@@ -213,7 +242,7 @@ class SteamBridge:
         body = await self._request(
             "POST",
             "/keys",
-            json={"keys": payload},
+            json={"keys": payload, "source": source},
             timeout=20,
         )
         self.key_sources = list(body.get("sources") or self.key_sources)

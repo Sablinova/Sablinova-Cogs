@@ -30,6 +30,32 @@ def redact_secrets(value: Any) -> str:
     return text[:160]
 
 
+def key_source_label(source: Any) -> str:
+    """Clean a per-key origin label for display in Discord."""
+    text = re.sub(r"[\r\n\t]+", " ", str(source or "")).strip()
+    return text[:80] if text else "unknown"
+
+
+def key_source_group(source: Any) -> str:
+    """Bucket an origin label for the watchlist overview summary."""
+    text = key_source_label(source)
+    low = text.lower()
+    if low == "unknown":
+        return "unknown"
+    if "sabbycore" in low:
+        return "SabbyCore"
+    if "manual" in low:
+        return "manual"
+    if "public list" in low or "depotkeys.json" in low:
+        return "public list"
+    if low.startswith("env") or "steam_depot_keys" in low:
+        return "env"
+    if "local" in low or "depotkeys.local" in low:
+        return "local file"
+    cleaned = re.sub(r"[^A-Za-z0-9 _().-]", "", text).strip()
+    return cleaned[:32] or "other"
+
+
 def normalize_depot_keys(entries: Any) -> dict[str, str]:
     """Keep only numeric depot ids mapped to 64-hex keys (lowercased)."""
     if not isinstance(entries, dict):
@@ -221,7 +247,7 @@ async def sync_app_depot_keys(
         return summary
 
     try:
-        saved = await steam.set_depot_keys(keys)
+        saved = await steam.set_depot_keys(keys, source="SabbyCore (Sigma/Hubcap)")
     except Exception as err:
         summary["error"] = f"could not save depot keys: {redact_secrets(err)}"
         return summary

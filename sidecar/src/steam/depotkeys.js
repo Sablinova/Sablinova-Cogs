@@ -38,11 +38,13 @@ export function readLocalKeysFile(filePath) {
   return parsed;
 }
 
-function writeLocalKeysFile(filePath, keys) {
+function writeJsonAtomic(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(keys, null, 2)}\n`);
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
     fs.renameSync(tmp, filePath);
   } catch (error) {
     try {
@@ -52,6 +54,10 @@ function writeLocalKeysFile(filePath, keys) {
     }
     throw error;
   }
+}
+
+function writeLocalKeysFile(filePath, keys) {
+  writeJsonAtomic(filePath, keys);
 }
 
 /** Add/replace a key in the local file. Returns {depotId, key, replaced}. */
@@ -102,6 +108,64 @@ export function removeLocalDepotKey(filePath, depotId) {
   return { depotId: id, removed };
 }
 
+/** Sanitise a human-readable origin label stored next to local keys. */
+export function sanitizeKeyOrigin(value, fallback = "local file") {
+  const text = String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (text || fallback).slice(0, 80);
+}
+
+/** Read per-depot origin metadata ({"<depotId>": "manual (owner)"}). */
+export function readKeyOrigins(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (error) {
+    throw new Error(`${path.basename(filePath)} is not valid JSON: ${error.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${path.basename(filePath)} must contain a JSON object`);
+  }
+  const origins = {};
+  for (const [depotId, origin] of Object.entries(parsed)) {
+    if (DEPOT_ID_RE.test(depotId) && typeof origin === "string") {
+      origins[depotId] = sanitizeKeyOrigin(origin);
+    }
+  }
+  return origins;
+}
+
+/** Merge origin labels for saved keys into the metadata file. */
+export function updateKeyOrigins(filePath, entries, fallback = "local file") {
+  const existing = readKeyOrigins(filePath);
+  let changed = false;
+  for (const [depotId, origin] of Object.entries(entries ?? {})) {
+    const id = String(depotId ?? "").trim();
+    if (!DEPOT_ID_RE.test(id)) continue;
+    const label = sanitizeKeyOrigin(origin, fallback);
+    if (existing[id] !== label) {
+      existing[id] = label;
+      changed = true;
+    }
+  }
+  if (changed) writeJsonAtomic(filePath, existing);
+  return existing;
+}
+
+/** Remove origin metadata for a deleted local key. */
+export function removeKeyOrigin(filePath, depotId) {
+  const id = String(depotId ?? "").trim();
+  if (!DEPOT_ID_RE.test(id)) return false;
+  const existing = readKeyOrigins(filePath);
+  if (!Object.prototype.hasOwnProperty.call(existing, id)) return false;
+  delete existing[id];
+  writeJsonAtomic(filePath, existing);
+  return true;
+}
+
 /** Keep only well-formed entries of a {"<depotId>": "<hex>"} object. */
 export function parseDepotKeysJson(parsed) {
   const keys = {};
@@ -123,30 +187,90 @@ export function depotKeysFromEnv(value) {
 }
 
 /**
- * Object that serves keys from an in-memory override map and falls back to the
- * cached JSON file per depot id. The file text is read, searched and released
- * per miss, so it never stays in memory.
+ * Object that serves keys from layered sources and falls back to the cached
+ * JSON file per depot id. The file text is read, searched and released per
+ * miss, so it never stays in memory.
+ *
+ * Precedence: live local saves > STEAM_DEPOT_KEYS > depotkeys.local.json >
+ * downloaded public list > cached public list.
  */
-function createKeyLookup({ cacheFile, overrides }) {
-  if (!cacheFile) return { ...overrides };
-  const known = { ...overrides };
-  return new Proxy(known, {
-    get(target, prop, receiver) {
-      if (typeof prop !== "string" || !/^\d+$/.test(prop)) return Reflect.get(target, prop, receiver);
-      if (prop in target) return target[prop];
-      let text;
-      try {
-        text = fs.readFileSync(cacheFile, "utf8");
-      } catch {
-        return undefined;
-      }
-      const match = text.match(new RegExp(`"${prop}"\\s*:\\s*"([0-9a-fA-F]{64})"`));
-      if (!match) return undefined;
-      const value = match[1].toLowerCase();
-      target[prop] = value; // keep the few keys that are actually used
-      return value;
-    },
-  });
+function createKeyLookup({ cacheFile, envKeys = {}, fileKeys = {}, remoteKeys = {} }) {
+  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  const live = {};
+  const cacheHits = {};
+
+  function readCache(depot) {
+    if (has(cacheHits, depot)) return cacheHits[depot];
+    if (!cacheFile) return undefined;
+    let text;
+    try {
+      text = fs.readFileSync(cacheFile, "utf8");
+    } catch {
+      return undefined;
+    }
+    const match = text.match(new RegExp(`"${depot}"\\s*:\\s*"([0-9a-fA-F]{64})"`));
+    if (!match) {
+      cacheHits[depot] = undefined;
+      return undefined;
+    }
+    const value = match[1].toLowerCase();
+    cacheHits[depot] = value;
+    return value;
+  }
+
+  function getKey(depot) {
+    if (has(live, depot)) return live[depot];
+    if (has(envKeys, depot)) return envKeys[depot];
+    if (has(fileKeys, depot)) return fileKeys[depot];
+    if (has(remoteKeys, depot)) return remoteKeys[depot];
+    return readCache(depot);
+  }
+
+  /** Which layer supplied a depot key: env, file, remote, or null. */
+  function layerOf(depotInput) {
+    const depot = String(depotInput ?? "");
+    if (!/^\d+$/.test(depot)) return null;
+    if (has(live, depot)) return "file";
+    if (has(envKeys, depot)) return "env";
+    if (has(fileKeys, depot)) return "file";
+    if (has(remoteKeys, depot)) return "remote";
+    if (readCache(depot) !== undefined) return "remote";
+    return null;
+  }
+
+  const keys = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (typeof prop !== "string" || !/^\d+$/.test(prop)) return undefined;
+        return getKey(prop);
+      },
+      set(_target, prop, value) {
+        if (typeof prop !== "string" || !/^\d+$/.test(prop)) return false;
+        if (value === undefined || value === null) {
+          delete live[prop];
+          delete fileKeys[prop];
+        } else {
+          live[prop] = String(value);
+        }
+        return true;
+      },
+      deleteProperty(_target, prop) {
+        if (typeof prop !== "string") return false;
+        delete live[prop];
+        // The server deletes the key from depotkeys.local.json; do not let the
+        // stale startup copy hide a public/env fallback after deletion.
+        delete fileKeys[prop];
+        return true;
+      },
+      has(_target, prop) {
+        return (
+          typeof prop === "string" && /^\d+$/.test(prop) && getKey(prop) !== undefined
+        );
+      },
+    }
+  );
+  return { keys, layerOf };
 }
 
 async function ensureRemoteDepotKeys(url, cacheFile, warn, fetchImpl) {
@@ -182,9 +306,11 @@ export async function loadDepotKeys(
 ) {
   const sources = [];
   let remoteKeys = {};
+  let remoteSource = null;
 
   if (keysUrl) {
     const remote = await ensureRemoteDepotKeys(keysUrl, cacheFile, warn, fetchImpl);
+    remoteSource = remote.source;
     if (remote.source) sources.push(`depotkeys.json (${remote.source})`);
     if (remote.parsed) remoteKeys = parseDepotKeysJson(remote.parsed);
   }
@@ -202,6 +328,11 @@ export async function loadDepotKeys(
   const envKeys = depotKeysFromEnv(env.STEAM_DEPOT_KEYS);
   if (Object.keys(envKeys).length > 0) sources.push("env");
 
-  const overrides = { ...remoteKeys, ...fileKeys, ...envKeys };
-  return { keys: createKeyLookup({ cacheFile: keysUrl ? cacheFile : undefined, overrides }), sources };
+  const { keys, layerOf } = createKeyLookup({
+    cacheFile: keysUrl ? cacheFile : undefined,
+    envKeys,
+    fileKeys,
+    remoteKeys,
+  });
+  return { keys, layerOf, remoteSource, sources };
 }
