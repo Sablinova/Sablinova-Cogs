@@ -560,6 +560,7 @@ def _get_live_vc_snapshot(bot: Any, sc: Any, guild: Any, member: Any) -> Dict[st
         "presence": presence,
         "mood": mood,
         "telemetry": telemetry,
+        "speak_queue": _get_speak_queue_snapshot(gid),
         "participants": _vc_participants(focus_vc) if focus_vc is not None else [],
         "voice_channels": voice_channels,
     }
@@ -1409,6 +1410,59 @@ async def synthesize_voice_preview(bot: Any, body: Any, *, is_owner: bool = Fals
                 pass
 
 
+_SPEAK_QUEUE_MAX = 25
+_speak_queues: Dict[int, List[Dict[str, Any]]] = {}
+_speak_current: Dict[int, Dict[str, Any]] = {}
+_speak_workers: Dict[int, asyncio.Task[None]] = {}
+_speak_seq = 0
+
+
+def _get_speak_queue_snapshot(guild_id: int) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    cur = _speak_current.get(guild_id)
+    if cur is not None:
+        out.append({
+            "id": cur["id"],
+            "author_id": cur["author_id"],
+            "author_name": cur["author_name"],
+            "avatar_url": cur["avatar_url"],
+            "text": cur["text"],
+            "status": "speaking",
+            "queued_at": cur["queued_at"],
+        })
+    for item in _speak_queues.get(guild_id, []):
+        out.append({
+            "id": item["id"],
+            "author_id": item["author_id"],
+            "author_name": item["author_name"],
+            "avatar_url": item["avatar_url"],
+            "text": item["text"],
+            "status": "queued",
+            "queued_at": item["queued_at"],
+        })
+    return out
+
+
+async def _run_speak_queue_worker(guild_id: int, guild: Any, vm: Any) -> None:
+    try:
+        while True:
+            q = _speak_queues.get(guild_id)
+            if not q:
+                break
+            item = q.pop(0)
+            _speak_current[guild_id] = item
+            try:
+                await vm.speak_text(guild, item["text"], author=item.get("_member"))
+            except Exception as exc:
+                log.warning("[SabbyWeb] Queued speak_text failed in guild=%s: %s", guild_id, exc)
+            finally:
+                _speak_current.pop(guild_id, None)
+            await asyncio.sleep(0.05)
+    finally:
+        _speak_current.pop(guild_id, None)
+        _speak_workers.pop(guild_id, None)
+
+
 async def run_voice_channel_action(
     bot: Any,
     uid: int,
@@ -1417,12 +1471,13 @@ async def run_voice_channel_action(
     *,
     is_owner: bool,
 ) -> Dict[str, Any]:
-    """Executes live VC actions (join, leave, say) for authorized users."""
+    """Executes live VC actions (join, leave, say, clear_queue) for authorized users."""
+    global _speak_seq
     if not isinstance(body, dict):
         raise VoiceValidationError("Request body must be a JSON object.")
     action = str(body.get("action") or "").strip().lower()
-    if action not in ("join", "leave", "say"):
-        raise VoiceValidationError("Invalid action (use 'join', 'leave', or 'say').")
+    if action not in ("join", "leave", "say", "clear_queue"):
+        raise VoiceValidationError("Invalid action (use 'join', 'leave', 'say', or 'clear_queue').")
 
     guild = bot.get_guild(guild_id) if hasattr(bot, "get_guild") else None
     if guild is None:
@@ -1459,15 +1514,59 @@ async def run_voice_channel_action(
         return {"ok": True, "message": msg, "voice": await build_voice_overview(bot, uid, is_owner=is_owner)}
 
     if action == "leave":
+        _speak_queues.pop(guild_id, None)
+        _speak_current.pop(guild_id, None)
+        worker = _speak_workers.pop(guild_id, None)
+        if worker and not worker.done():
+            worker.cancel()
         msg = await vm.leave_channel(guild)
         log.info("[SabbyWeb AUDIT] uid=%s voice action=leave guild=%s", uid, guild_id)
         return {"ok": True, "message": msg, "voice": await build_voice_overview(bot, uid, is_owner=is_owner)}
 
+    if action == "clear_queue":
+        cleared = len(_speak_queues.get(guild_id, []))
+        _speak_queues[guild_id] = []
+        log.info("[SabbyWeb AUDIT] uid=%s voice action=clear_queue guild=%s cleared=%d", uid, guild_id, cleared)
+        return {"ok": True, "message": f"Cleared {cleared} queued message(s).", "voice": await build_voice_overview(bot, uid, is_owner=is_owner)}
+
     text = str(body.get("text") or "").strip()
     if not text or len(text) > MAX_PREVIEW_CHARS:
         raise VoiceValidationError(f"Spoken text must be 1 to {MAX_PREVIEW_CHARS} characters.")
-    ok = await vm.speak_text(guild, text, author=member)
-    if not ok:
+
+    vc = getattr(guild, "voice_client", None)
+    bot_conn = bool(vc and getattr(vc, "is_connected", lambda: False)())
+    user_vc = getattr(getattr(member, "voice", None), "channel", None) if member is not None else None
+    if not bot_conn and user_vc is None:
         raise VoiceValidationError("Could not speak in voice channel. Make sure you or Sabby are in a call.")
-    log.info("[SabbyWeb AUDIT] uid=%s voice action=say guild=%s len=%d", uid, guild_id, len(text))
-    return {"ok": True, "message": "Spoke in voice channel.", "voice": await build_voice_overview(bot, uid, is_owner=is_owner)}
+
+    q = _speak_queues.setdefault(guild_id, [])
+    if len(q) >= _SPEAK_QUEUE_MAX:
+        raise VoiceValidationError(f"Speak queue is full ({_SPEAK_QUEUE_MAX} messages max). Wait a moment and try again.")
+
+    _speak_seq += 1
+    author_name = str(getattr(member, "display_name", None) or getattr(member, "name", None) or f"User {uid}")
+    entry: Dict[str, Any] = {
+        "id": str(_speak_seq),
+        "author_id": str(uid),
+        "author_name": author_name[:64],
+        "avatar_url": _avatar_url_of(member) if member is not None else None,
+        "text": text,
+        "queued_at": int(time.time()),
+        "_member": member,
+    }
+    q.append(entry)
+    pos = len(q) + (1 if guild_id in _speak_current else 0)
+
+    worker = _speak_workers.get(guild_id)
+    if worker is None or worker.done():
+        _speak_workers[guild_id] = asyncio.create_task(
+            _run_speak_queue_worker(guild_id, guild, vm),
+            name=f"sabbyweb-speak-queue-{guild_id}",
+        )
+        msg = "Speaking now in voice channel."
+    else:
+        msg = f"Queued #{pos} in voice channel."
+
+    await asyncio.sleep(0)
+    log.info("[SabbyWeb AUDIT] uid=%s voice action=say guild=%s len=%d pos=%d", uid, guild_id, len(text), pos)
+    return {"ok": True, "message": msg, "voice": await build_voice_overview(bot, uid, is_owner=is_owner)}
