@@ -8,6 +8,7 @@ import {
   normalizeDepotKey,
   removeLocalDepotKey,
   setLocalDepotKey,
+  setLocalDepotKeys,
 } from "../src/steam/depotkeys.js";
 
 const KEY_A = "a".repeat(64);
@@ -59,6 +60,43 @@ test("setLocalDepotKey rejects an invalid local file instead of clobbering it", 
 
   fs.writeFileSync(file, "[]");
   assert.throws(() => setLocalDepotKey(file, "3717071", KEY_A), /JSON object/);
+});
+
+test("setLocalDepotKeys merges a batch atomically and reports changes", () => {
+  const file = tmpFile();
+  setLocalDepotKey(file, "3717071", KEY_A);
+
+  const first = setLocalDepotKeys(file, {
+    "3717071": KEY_A, // unchanged
+    "3717072": KEY_B, // added
+    "3717073": KEY_A.toUpperCase(), // added, normalised
+  });
+  assert.deepEqual(first, { added: 2, replaced: 0, unchanged: 1, saved: 2 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    "3717071": KEY_A,
+    "3717072": "b".repeat(64),
+    "3717073": KEY_A,
+  });
+
+  const second = setLocalDepotKeys(file, { "3717071": KEY_B });
+  assert.deepEqual(second, { added: 0, replaced: 1, unchanged: 0, saved: 1 });
+
+  const noop = setLocalDepotKeys(file, { "3717072": KEY_B });
+  assert.deepEqual(noop, { added: 0, replaced: 0, unchanged: 1, saved: 0 });
+});
+
+test("setLocalDepotKeys validates the whole batch before writing", () => {
+  const file = tmpFile();
+  setLocalDepotKey(file, "3717071", KEY_A);
+  assert.throws(
+    () => setLocalDepotKeys(file, { "3717072": KEY_B, "3717073": "bad" }),
+    /64 hex characters/
+  );
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    "3717071": KEY_A,
+  });
+  assert.throws(() => setLocalDepotKeys(file, {}), /No depot keys given/);
+  assert.throws(() => setLocalDepotKeys(file, []), /keys must be an object/);
 });
 
 test("removeLocalDepotKey removes only the requested depot", () => {

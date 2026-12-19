@@ -10,7 +10,8 @@
 //   GET  /appinfo?appids=730,570      raw PICS appinfo per app
 //   GET  /changes                     app ids Steam reported as changed
 //   GET  /keys?depots=731,732         which depots have a decryption key
-//   POST /keys                        save a {depot_id, key} to depotkeys.local.json
+//   POST /keys                        save {depot_id, key} or {keys: {id: key}}
+//                                     to depotkeys.local.json (batch is atomic)
 //   DELETE /keys?depot_id=731         remove a locally saved depot key
 //   POST /diff                        download manifests and diff them
 //   POST /admin/restart               exit so the bot or service manager restarts us
@@ -24,8 +25,10 @@ import fs from "node:fs";
 import { PicsClient } from "./src/steam/pics.js";
 import {
   loadDepotKeys,
+  normalizeDepotKey,
   removeLocalDepotKey,
   setLocalDepotKey,
+  setLocalDepotKeys,
   DEFAULT_DEPOT_KEYS_URL,
 } from "./src/steam/depotkeys.js";
 import { ManifestProvider } from "./src/steam/provider.js";
@@ -145,11 +148,33 @@ async function handle(req, res, url) {
 
   if (url.pathname === "/keys" && req.method === "POST") {
     const body = await readBody(req);
+    const source = path.basename(LOCAL_KEYS_FILE);
+    if (body.keys && typeof body.keys === "object" && !Array.isArray(body.keys)) {
+      try {
+        const saved = setLocalDepotKeys(LOCAL_KEYS_FILE, body.keys);
+        // Update the live lookup too, so the next diff decrypts without a restart.
+        for (const [depotId, key] of Object.entries(body.keys)) {
+          const normalized = normalizeDepotKey(depotId, key);
+          depotKeys[normalized.depotId] = normalized.key;
+        }
+        if (!keySources.includes(source)) keySources.push(source);
+        log(
+          `Depot keys saved: ${saved.added} added, ${saved.replaced} replaced, ` +
+            `${saved.unchanged} unchanged`
+        );
+        return send(res, 200, {
+          ok: true,
+          ...saved,
+          sources: keySources,
+        });
+      } catch (error) {
+        return send(res, 400, { error: error.message });
+      }
+    }
     try {
       const saved = setLocalDepotKey(LOCAL_KEYS_FILE, body.depot_id, body.key);
       // Update the live lookup too, so the next diff decrypts without a restart.
       depotKeys[saved.depotId] = saved.key;
-      const source = path.basename(LOCAL_KEYS_FILE);
       if (!keySources.includes(source)) keySources.push(source);
       log(`Depot key saved for ${saved.depotId} (${saved.replaced ? "replaced" : "new"})`);
       return send(res, 200, {

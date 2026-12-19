@@ -64,6 +64,31 @@ export function setLocalDepotKey(filePath, depotId, key) {
   return { ...normalized, replaced };
 }
 
+/** Add/replace several keys in the local file atomically. */
+export function setLocalDepotKeys(filePath, entries) {
+  if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
+    throw new Error("keys must be an object mapping depot ids to 64-hex keys");
+  }
+  const pairs = Object.entries(entries).map(([depotId, key]) => normalizeDepotKey(depotId, key));
+  if (pairs.length === 0) throw new Error("No depot keys given");
+  const existing = readLocalKeysFile(filePath);
+  let added = 0;
+  let replaced = 0;
+  let unchanged = 0;
+  for (const { depotId, key } of pairs) {
+    const had = Object.prototype.hasOwnProperty.call(existing, depotId);
+    if (had && String(existing[depotId]).toLowerCase() === key) {
+      unchanged += 1;
+      continue;
+    }
+    existing[depotId] = key;
+    if (had) replaced += 1;
+    else added += 1;
+  }
+  if (added || replaced) writeLocalKeysFile(filePath, existing);
+  return { added, replaced, unchanged, saved: added + replaced };
+}
+
 /** Remove a key from the local file. Returns {depotId, removed}. */
 export function removeLocalDepotKey(filePath, depotId) {
   const id = String(depotId ?? "").trim();

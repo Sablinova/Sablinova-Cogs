@@ -13,6 +13,8 @@ Endpoints used:
     GET  /appinfo?appids=730,570    raw PICS appinfo per app
     GET  /changes                   app ids Steam reported as changed
     GET  /keys?depots=731,732       which depots have a decryption key
+    POST /keys                      save depot decryption key(s) live
+    DELETE /keys                    remove a locally saved depot key
     POST /diff                      download manifests and diff them
 """
 
@@ -196,6 +198,23 @@ class SteamBridge:
             "/keys",
             json={"depot_id": str(depot_id), "key": key},
             timeout=15,
+        )
+        self.key_sources = list(body.get("sources") or self.key_sources)
+        return body
+
+    async def set_depot_keys(self, keys: dict) -> dict:
+        """Save several 64-hex depot keys in one atomic sidecar write."""
+        payload = {
+            str(depot_id).strip(): str(key).strip().lower()
+            for depot_id, key in (keys or {}).items()
+        }
+        if not payload:
+            raise SidecarUnavailable("No depot keys to save")
+        body = await self._request(
+            "POST",
+            "/keys",
+            json={"keys": payload},
+            timeout=20,
         )
         self.key_sources = list(body.get("sources") or self.key_sources)
         return body

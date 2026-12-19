@@ -18,6 +18,7 @@ import threading
 
 from .steam_bridge import SteamBridge, SidecarUnavailable, build_of, depots_of, dlc_ids
 from .sidecar_ctl import SidecarSupervisor
+from .sabby_keys import SabbyCoreKeySource, redact_secrets, sync_app_depot_keys
 from . import steam_files as sf
 
 
@@ -861,11 +862,18 @@ class DenuvoWatch(commands.Cog):
         # Restart/update the sidecar from Discord: asks an external service to
         # exit (systemd restarts it) or runs node itself when none is present.
         self.sidecar = SidecarSupervisor(self.steam, self.session, log=print)
+        # Depot keys come from the private SabbyCore cog when co-installed, so
+        # this public cog never needs Sigma/Hubcap credentials in its repo.
+        self._sabby_keys = SabbyCoreKeySource(self.bot, self.session, log=print)
         # Coalesce a burst of PICS changelists for the same app into one check.
         self._pending_pics_checks: dict[str, asyncio.Task] = {}
         self._pics_debounce = 5.0
 
     # ── PICS helpers ─────────────────────────────────────────────────────
+    async def _sync_depot_keys(self, appid: int, depot_ids=None) -> dict:
+        """Fetch missing depot keys for one app via SabbyCore and save them."""
+        return await sync_app_depot_keys(self.steam, self._sabby_keys, appid, depot_ids)
+
     async def _appinfo_many(self, appids) -> dict:
         """PICS appinfo for several apps in one request ({} on failure)."""
         try:
@@ -1413,6 +1421,34 @@ class DenuvoWatch(commands.Cog):
                         new_total_bytes = sum(new_depot_sizes.values()) if new_depot_sizes else 0
                         new["old_build_size_bytes"] = old_total_bytes
                         new["new_build_size_bytes"] = new_total_bytes
+
+                        # Auto-add any missing depot keys from the private
+                        # SabbyCore cog before decrypting changed manifests.
+                        changed_depots = [
+                            depot_id
+                            for depot_id, new_manifest_id in new_manifests.items()
+                            if old_manifests.get(depot_id)
+                            and old_manifests.get(depot_id) != new_manifest_id
+                        ]
+                        if changed_depots:
+                            try:
+                                key_sync = await self._sync_depot_keys(appid, changed_depots)
+                                if key_sync.get("saved"):
+                                    print(
+                                        f"[DenuvoWatch] {new['name']}: auto-added "
+                                        f"{key_sync['saved']} depot key(s) via "
+                                        f"{key_sync.get('source') or 'SabbyCore'}"
+                                    )
+                                elif key_sync.get("error"):
+                                    print(
+                                        f"[DenuvoWatch][INFO] {new['name']}: depot key "
+                                        f"auto-fetch skipped ({key_sync['error']})"
+                                    )
+                            except Exception as e:
+                                print(
+                                    f"[DenuvoWatch][WARN] depot key sync for {appid} "
+                                    f"failed: {redact_secrets(e)}"
+                                )
 
                         # Exact file changes: download the old and new manifest
                         # of every changed depot and diff them file by file.
@@ -2246,12 +2282,30 @@ class DenuvoWatch(commands.Cog):
             await ctx.send("No depot data recorded yet — run `dforcecheck` first.")
             return
 
+        auto_note = ""
         async with ctx.typing():
             try:
                 known = await self.steam.keys_status(manifests.keys())
             except Exception as e:
                 await ctx.send(f"❌ Could not ask the sidecar about depot keys: `{e}`")
                 return
+            if not all(known.get(str(d), False) for d in manifests):
+                try:
+                    sync = await self._sync_depot_keys(appid, manifests.keys())
+                except Exception as e:
+                    auto_note = f"⚠️ Auto-fetch failed: `{redact_secrets(e)}`"
+                else:
+                    if sync.get("saved"):
+                        auto_note = (
+                            f"✅ Auto-added {sync['saved']} key(s) via SabbyCore"
+                            + (f" ({sync.get('source')})" if sync.get("source") else "")
+                        )
+                        try:
+                            known = await self.steam.keys_status(manifests.keys())
+                        except Exception:
+                            pass
+                    elif sync.get("error"):
+                        auto_note = f"ℹ️ Auto-fetch: {sync['error']}"
             lines, have = [], 0
             for depot_id in sorted(
                 manifests, key=lambda d: -int(info.get("depot_sizes", {}).get(d, 0) or 0)
@@ -2268,13 +2322,16 @@ class DenuvoWatch(commands.Cog):
             color=discord.Color.green() if have == len(manifests) else discord.Color.orange(),
         )
         embed.add_field(name="Keys Available", value=f"{have}/{len(manifests)} tracked depots", inline=True)
+        if auto_note:
+            embed.add_field(name="Auto-fetch", value=auto_note[:1024], inline=False)
         if have < len(manifests):
             embed.add_field(
                 name="\u200b",
                 value=(
                     "-# Depots without a key still get correct file counts and sizes, "
-                    "but their paths show as `<encrypted:…>`. Add keys with "
-                    "`denuvowatch depotkey add <depot_id> <64-hex key>` (owner only)."
+                    "but their paths show as `<encrypted:…>`. Keys are auto-fetched "
+                    "from SabbyCore when available; the owner can also set one with "
+                    "`denuvowatch depotkey add <depot_id> <64-hex key>`."
                 ),
                 inline=False,
             )
@@ -2675,6 +2732,10 @@ class DenuvoWatch(commands.Cog):
             lines.append(f"**Manifest provider:** `{health['provider']}`")
         if health.get("key_sources"):
             lines.append(f"**Depot keys:** {', '.join(health['key_sources'])}")
+        lines.append(
+            "**SabbyCore key fetch:** "
+            + ("available" if self._sabby_keys.available else "not loaded")
+        )
         if self.sidecar.dir:
             lines.append(f"**Sidecar dir:** `{self.sidecar.dir}`")
         if not up and self.steam.last_error:
@@ -2713,12 +2774,74 @@ class DenuvoWatch(commands.Cog):
         """Add a 64-hex decryption key for depots whose filenames are encrypted."""
         prefix = ctx.clean_prefix
         await ctx.send(
-            "**Depot decryption keys** (owner only)\n"
+            "**Depot decryption keys** (owner only, applied live)\n"
+            f"`{prefix}denuvowatch depotkey sync <game or AppID>` — fetch keys via SabbyCore/Sigma\n"
             f"`{prefix}denuvowatch depotkey add <depot_id> <64-hex key>`\n"
             f"`{prefix}denuvowatch depotkey remove <depot_id>`\n"
-            "Saved keys apply immediately (no sidecar restart). Check locked "
-            "depots for a game with `dkeys <game>`."
+            "Missing keys are auto-fetched from the co-installed SabbyCore cog when "
+            "depot changes are detected. Manual keys override automatic ones. Check "
+            "a game with `dkeys <game>`."
         )
+
+    @denuvowatch_depotkey.command(name="sync", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depotkey_sync(self, ctx: commands.Context, *, query: str):
+        """Fetch missing depot keys for a watched game via SabbyCore/Sigma."""
+        query = query.strip("\"' \t\r\n")
+        games = await self._guild_games(ctx.guild)
+        appid = None
+        if query.isdigit() and query in games:
+            appid = int(query)
+        else:
+            query_norm = normalize_game_name(query)
+            for appid_str, info in games.items():
+                if query_norm and query_norm in normalize_game_name(info["name"]):
+                    appid = int(appid_str)
+                    break
+        if appid is None:
+            await ctx.send(f"❌ `{query}` not found in this server's watchlist.")
+            return
+
+        info = games[str(appid)]
+        manifests = info.get("manifests", {})
+        if not manifests:
+            await ctx.send("No depot data recorded yet — run `dforcecheck` first.")
+            return
+
+        async with ctx.typing():
+            try:
+                sync = await self._sync_depot_keys(appid, manifests.keys())
+            except Exception as e:
+                await ctx.send(f"❌ Depot key sync failed: `{redact_secrets(e)}`")
+                return
+
+        if sync.get("saved"):
+            detail = (
+                f"{sync['added']} added, {sync['replaced']} replaced, "
+                f"{sync['unchanged']} unchanged"
+            )
+            message = (
+                f"✅ Synced depot keys for **{info['name']}** (`{appid}`): "
+                f"{sync['saved']} saved ({detail})."
+            )
+            if sync.get("still_missing"):
+                message += f" Still missing keys for `{len(sync['still_missing'])}` depot(s)."
+            await ctx.send(message)
+        elif not sync.get("missing"):
+            await ctx.send(
+                f"✅ All {sync['checked']} tracked depots for **{info['name']}** already have keys."
+            )
+        elif sync.get("fetched"):
+            message = (
+                f"ℹ️ SabbyCore returned {sync['fetched']} key(s) for **{info['name']}**, "
+                "but no missing depots were covered."
+            )
+            if sync.get("still_missing"):
+                message += f" Still missing: `{len(sync['still_missing'])}` depot(s)."
+            await ctx.send(message)
+        else:
+            reason = sync.get("error") or "SabbyCore returned no keys"
+            await ctx.send(f"⚠️ Could not auto-add keys for **{info['name']}**: `{reason}`")
 
     @denuvowatch_depotkey.command(name="add", with_app_command=False)
     @owner_only()
