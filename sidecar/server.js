@@ -11,6 +11,7 @@
 //   GET  /changes                     app ids Steam reported as changed
 //   GET  /keys?depots=731,732         which depots have a decryption key
 //   POST /diff                        download manifests and diff them
+//   POST /admin/restart               exit so the bot or service manager restarts us
 //
 // Bound to 127.0.0.1 by default: it has no authentication and is not meant to
 // face the internet. A shared token can be required with SIDECAR_TOKEN.
@@ -33,6 +34,7 @@ const KEYS_URL = process.env.STEAM_DEPOT_KEYS_URL ?? DEFAULT_DEPOT_KEYS_URL;
 const MAX_BODY = 1_000_000;
 
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
+const STARTED_AT = new Date().toISOString();
 
 // ── state ──────────────────────────────────────────────────────────────────
 const pics = new PicsClient({ log });
@@ -96,6 +98,8 @@ async function handle(req, res, url) {
   if (url.pathname === "/health") {
     return send(res, 200, {
       ok: true,
+      pid: process.pid,
+      started_at: STARTED_AT,
       connected: pics.connected,
       pending_changes: pendingChanges.size,
       last_change_number: lastChangeNumber,
@@ -151,7 +155,26 @@ async function handle(req, res, url) {
     return send(res, 200, { diffs });
   }
 
+  if (url.pathname === "/admin/restart" && req.method === "POST") {
+    // Let the bot (or systemd Restart=always) bring the process back.
+    log("Restart requested over HTTP — exiting so the supervisor restarts us");
+    send(res, 202, { ok: true, restarting: true });
+    setTimeout(() => shutdown(), 100);
+    return;
+  }
+
   return send(res, 404, { error: "Unknown endpoint" });
+}
+
+function shutdown(code = 0) {
+  try {
+    pics.disconnect();
+  } catch {
+    // already gone
+  }
+  server.close(() => process.exit(code));
+  server.closeIdleConnections?.();
+  setTimeout(() => process.exit(code), 3000).unref();
 }
 
 // ── server ─────────────────────────────────────────────────────────────────
@@ -213,13 +236,7 @@ async function connectForever(delayMs = 15_000) {
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     log(`${signal} — shutting down`);
-    try {
-      pics.disconnect();
-    } catch {
-      // already gone
-    }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    shutdown(0);
   });
 }
 

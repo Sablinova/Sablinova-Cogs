@@ -6,6 +6,10 @@
 #   journalctl -u denuvowatch-sidecar -f
 #
 # Edit User, WorkingDirectory and the data path to match your VPS.
+# Restart/update from Discord (owner only):
+#   [p]denuvowatch sidecar
+#   [p]denuvowatch sidecar restart
+#   [p]denuvowatch sidecar update
 [Unit]
 Description=DenuvoWatch Steam sidecar (PICS over WebSocket)
 After=network-online.target
@@ -17,7 +21,7 @@ User=sablinova
 WorkingDirectory=/opt/denuvowatch-sidecar
 ExecStart=/usr/bin/node server.js
 Restart=always
-RestartSec=10
+RestartSec=2
 Environment=NODE_ENV=production
 Environment=SIDECAR_HOST=127.0.0.1
 Environment=SIDECAR_PORT=8731

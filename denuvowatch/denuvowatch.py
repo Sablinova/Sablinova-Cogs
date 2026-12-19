@@ -17,6 +17,7 @@ import os
 import threading
 
 from .steam_bridge import SteamBridge, SidecarUnavailable, build_of, depots_of, dlc_ids
+from .sidecar_ctl import SidecarSupervisor
 from . import steam_files as sf
 
 
@@ -857,6 +858,9 @@ class DenuvoWatch(commands.Cog):
             token=os.environ.get("DENUVOWATCH_SIDECAR_TOKEN", ""),
             log=print,
         )
+        # Restart/update the sidecar from Discord: asks an external service to
+        # exit (systemd restarts it) or runs node itself when none is present.
+        self.sidecar = SidecarSupervisor(self.steam, self.session, log=print)
         # Coalesce a burst of PICS changelists for the same app into one check.
         self._pending_pics_checks: dict[str, asyncio.Task] = {}
         self._pics_debounce = 5.0
@@ -915,7 +919,13 @@ class DenuvoWatch(commands.Cog):
         ):
             task.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
-        asyncio.create_task(self.session.close())
+        asyncio.create_task(self._close_resources())
+
+    async def _close_resources(self):
+        try:
+            await self.sidecar.stop()
+        finally:
+            await self.session.close()
 
     async def _startup_sequence(self):
         await self.bot.wait_until_red_ready()
@@ -933,7 +943,8 @@ class DenuvoWatch(commands.Cog):
         else:
             print(
                 f"[DenuvoWatch][WARN] Sidecar not ready: {self.steam.last_error}. "
-                "Checks will be skipped until it is. Is the service running?"
+                "Checks will be skipped until it is. Run "
+                "`denuvowatch sidecar restart` (or update) to bring it up."
             )
         # Drop whatever changes queued while the bot was down; the periodic
         # scan below picks up anything that actually moved.
@@ -2633,3 +2644,64 @@ class DenuvoWatch(commands.Cog):
                     f"🗑️ Revoked dcheck access for {user.mention} (`{user.id}`).",
                     allowed_mentions=no_pings,
                 )
+
+    # ── sidecar control (owner only) ──────────────────────────────────────
+    @denuvowatch.group(name="sidecar", invoke_without_command=True, with_app_command=False)
+    @owner_only()
+    async def denuvowatch_sidecar(self, ctx: commands.Context):
+        """Show the DenuvoWatch Steam sidecar status."""
+        health = await self.steam.health()
+        up = bool(health.get("ok"))
+        if self.sidecar.pid:
+            mode = f"managed by bot (pid `{self.sidecar.pid}`)"
+        elif up:
+            mode = "external service"
+        else:
+            mode = "not running"
+
+        if not up:
+            steam_state = "❌ sidecar unreachable"
+        elif health.get("connected"):
+            steam_state = "✅ connected"
+        else:
+            steam_state = "⏳ sidecar up, Steam connecting"
+
+        lines = [
+            f"**State:** {mode}",
+            f"**Steam:** {steam_state}",
+            f"**URL:** `{self.steam.base_url}`",
+        ]
+        if health.get("provider"):
+            lines.append(f"**Manifest provider:** `{health['provider']}`")
+        if health.get("key_sources"):
+            lines.append(f"**Depot keys:** {', '.join(health['key_sources'])}")
+        if self.sidecar.dir:
+            lines.append(f"**Sidecar dir:** `{self.sidecar.dir}`")
+        if not up and self.steam.last_error:
+            lines.append(f"**Error:** `{self.steam.last_error}`")
+        lines.append(
+            "\n`denuvowatch sidecar restart` — restart or start it\n"
+            "`denuvowatch sidecar update` — pull latest sidecar files from GitHub, then restart"
+        )
+        embed = discord.Embed(
+            title="🛠️ DenuvoWatch Sidecar",
+            description="\n".join(lines),
+            color=discord.Color.green() if up else discord.Color.red(),
+        )
+        await ctx.send(embed=embed)
+
+    @denuvowatch_sidecar.command(name="restart", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_sidecar_restart(self, ctx: commands.Context):
+        """Restart the Steam sidecar (or start it if it is down)."""
+        async with ctx.typing():
+            ok, message = await self.sidecar.restart()
+        await ctx.send(("✅ " if ok else "❌ ") + message)
+
+    @denuvowatch_sidecar.command(name="update", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_sidecar_update(self, ctx: commands.Context):
+        """Update the Steam sidecar files from GitHub and restart it."""
+        async with ctx.typing():
+            ok, message = await self.sidecar.update_from_repo()
+        await ctx.send(("✅ " if ok else "❌ ") + message)

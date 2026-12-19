@@ -174,6 +174,10 @@ class SteamBridge:
         )
         return list(body.get("diffs") or [])
 
+    async def restart_sidecar(self) -> dict:
+        """Ask the sidecar to exit so its service manager (or the cog) restarts it."""
+        return await self._request("POST", "/admin/restart", timeout=10)
+
     async def keys_status(self, depot_ids: Iterable) -> dict:
         """``{depot_id: bool}`` - whether a decryption key is known."""
         ids = [str(d) for d in depot_ids if str(d).isdigit()]
