@@ -1136,8 +1136,8 @@ def build_app(cog: Any) -> web.Application:
         except VoiceValidationError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:
-            log.error("[SabbyWeb] Fish Audio model search failed: %s", exc, exc_info=True)
-            return web.json_response({"error": "Fish Audio search temporarily unavailable."}, status=502)
+            log.error("[SabbyWeb] Voice database search failed: %s", exc, exc_info=True)
+            return web.json_response({"error": "Voice database search temporarily unavailable."}, status=502)
 
     async def handle_voice_edge_voices(request: web.Request) -> web.Response:
         sess = _require_session(request)
@@ -1372,6 +1372,8 @@ def build_app(cog: Any) -> web.Application:
     app.router.add_get("/voice/state", handle_voice_state)
     app.router.add_patch("/voice/guilds/{guild_id}/settings", handle_voice_patch_settings)
     app.router.add_post("/voice/guilds/{guild_id}/action", handle_voice_action)
+    app.router.add_get("/voice/database", handle_voice_fish_search)
+    app.router.add_get("/voice/standard", handle_voice_edge_voices)
     app.router.add_get("/voice/fish/models", handle_voice_fish_search)
     app.router.add_get("/voice/edge/voices", handle_voice_edge_voices)
     app.router.add_post("/voice/preview", handle_voice_preview)

@@ -1215,6 +1215,8 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
         assert reg_json["guilds"] == []
         assert reg_json["unauthorized_in_call"]["channel_name"] == "Lounge VC"
         assert "global_settings" not in reg_json
+        assert (await client.get("/voice/database?q=anime", cookies=reg_cookies)).status == 403
+        assert (await client.get("/voice/standard?q=ava", cookies=reg_cookies)).status == 403
         assert (await client.get("/voice/fish/models?q=anime", cookies=reg_cookies)).status == 403
         assert (await client.post("/voice/preview", cookies=reg_cookies, headers=reg_headers, json={"provider": "edge_tts"})).status == 403
         assert (await client.patch(f"/voice/guilds/{gid}/settings", cookies=reg_cookies, headers=reg_headers, json={"scope": "guild", "settings": {"fish_audio_speed": 1.2}})).status == 403
@@ -1298,7 +1300,17 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
         assert r_say.status == 200
         sc.voice_manager.speak_text.assert_awaited_once()
 
-        # Live Fish model search sanitizes untrusted sample URLs
+        # Validation errors never expose provider branding
+        r_bad = await client.patch(
+            f"/voice/guilds/{gid}/settings",
+            cookies=wl_cookies,
+            headers=wl_headers,
+            json={"scope": "guild", "settings": {"fish_audio_voice_id": "!!bad!!"}},
+        )
+        assert r_bad.status == 400
+        assert "fish audio" not in (await r_bad.text()).lower()
+
+        # Live voice database search sanitizes untrusted sample URLs
         from sabbyweb.api import voice_panel as vp
         assert vp._safe_sample_url("https://platform.r2.fish.audio/task/abc.mp3") is not None
         assert vp._safe_sample_url("https://evil.example/payload.mp3") is None

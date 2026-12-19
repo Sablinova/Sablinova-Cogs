@@ -419,14 +419,14 @@ async def patch_voice_settings(
     if "voice_tts_provider" in settings_patch:
         prov = str(settings_patch["voice_tts_provider"] or "").strip().lower()
         if prov not in ALLOWED_PROVIDERS:
-            raise VoiceValidationError("Invalid provider (use 'fish_audio' or 'edge_tts').")
+            raise VoiceValidationError("Invalid voice engine mode.")
         await cm.set_voice_tts_provider(prov, scope=scope, target_id=target_id)
         updated_keys.append("voice_tts_provider")
 
     if "fish_audio_voice_id" in settings_patch:
         vid = str(settings_patch["fish_audio_voice_id"] or "").strip()
         if vid and not VOICE_ID_RE.match(vid):
-            raise VoiceValidationError("Invalid Fish Audio voice ID format.")
+            raise VoiceValidationError("Invalid voice reference ID format.")
         await cm.set_fish_audio_voice_id(vid, scope=scope, target_id=target_id)
         updated_keys.append("fish_audio_voice_id")
 
@@ -439,7 +439,7 @@ async def patch_voice_settings(
     if "fish_audio_model" in settings_patch:
         mod_name = str(settings_patch["fish_audio_model"] or "").strip()
         if not MODEL_NAME_RE.match(mod_name):
-            raise VoiceValidationError("Invalid Fish Audio model name.")
+            raise VoiceValidationError("Invalid voice model name.")
         await cm.set_fish_audio_model(mod_name, scope=scope, target_id=target_id)
         updated_keys.append("fish_audio_model")
 
@@ -489,7 +489,7 @@ async def patch_voice_settings(
     if "edge_tts_voice" in settings_patch:
         ev = str(settings_patch["edge_tts_voice"] or "").strip()
         if not EDGE_VOICE_RE.match(ev):
-            raise VoiceValidationError("Invalid Edge-TTS voice identifier.")
+            raise VoiceValidationError("Invalid voice identifier.")
         if hasattr(cm, "set_edge_tts_voice"):
             await cm.set_edge_tts_voice(ev, scope=scope, target_id=target_id)
         updated_keys.append("edge_tts_voice")
@@ -571,7 +571,7 @@ async def search_fish_audio_models(
     try:
         async with client.get(FISH_MODEL_SEARCH_URL, params=params, headers=headers) as resp:
             if resp.status != 200:
-                raise VoiceValidationError(f"Fish Audio search returned HTTP {resp.status}.")
+                raise VoiceValidationError(f"Voice database search returned HTTP {resp.status}.")
             raw = await resp.json()
     finally:
         if owns_session:
@@ -631,7 +631,7 @@ async def list_edge_tts_voices(
             import edge_tts  # type: ignore[import-not-found]
             raw_voices = await edge_tts.list_voices()
         except Exception as exc:
-            raise VoiceValidationError(f"Could not load Edge-TTS voice catalog: {exc}") from exc
+            raise VoiceValidationError(f"Could not load standard voice library: {exc}") from exc
 
         cleaned: List[Dict[str, str]] = []
         for v in raw_voices or []:
@@ -699,14 +699,14 @@ async def synthesize_voice_preview(bot: Any, body: Any) -> bytes:
                 raise VoiceValidationError("SabbyCore is not loaded.")
             api_key = str(await sc.config_manager.get_fish_audio_api_key() or "").strip()
             if not api_key:
-                raise VoiceValidationError("Fish Audio API key is not configured on the bot.")
+                raise VoiceValidationError("Studio voice service is not configured on the bot.")
 
             voice_id = str(body.get("fish_audio_voice_id") or "").strip()
             if voice_id and not VOICE_ID_RE.match(voice_id):
-                raise VoiceValidationError("Invalid Fish Audio voice ID.")
+                raise VoiceValidationError("Invalid voice reference ID.")
             model = str(body.get("fish_audio_model") or "s2.1-pro-free").strip()
             if not MODEL_NAME_RE.match(model):
-                raise VoiceValidationError("Invalid Fish Audio model.")
+                raise VoiceValidationError("Invalid voice model.")
             temperature = max(0.1, min(1.0, float(body.get("fish_audio_temperature", 0.7) or 0.7)))
             speed = max(0.5, min(2.0, float(body.get("fish_audio_speed", 1.0) or 1.0)))
             volume = max(-20.0, min(20.0, float(body.get("fish_audio_volume", 0.0) or 0.0)))
@@ -727,7 +727,7 @@ async def synthesize_voice_preview(bot: Any, body: Any) -> bytes:
         else:
             edge_voice = str(body.get("edge_tts_voice") or "en-US-AvaNeural").strip()
             if not EDGE_VOICE_RE.match(edge_voice):
-                raise VoiceValidationError("Invalid Edge-TTS voice name.")
+                raise VoiceValidationError("Invalid voice name.")
             out_path = await tts_mod.synthesize_edge_tts(text=text, voice=edge_voice)
 
         with open(out_path, "rb") as fh:
