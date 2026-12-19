@@ -13,7 +13,11 @@ import time
 from discord.ext import tasks
 from redbot.core import Config, commands
 from redbot.core.bot import Red
+import os
 import threading
+
+from .steam_bridge import SteamBridge, SidecarUnavailable, build_of, depots_of, dlc_ids
+from . import steam_files as sf
 
 
 # ─── Static config ─────────────────────────────────────────────────────────
@@ -65,14 +69,8 @@ _tls = threading.local()
 
 # ─── Steam helpers ─────────────────────────────────────────────────────────
 def format_size(size_bytes: int) -> str:
-    if size_bytes >= 1_073_741_824:
-        return f"{size_bytes / 1_073_741_824:.2f} GB"
-    elif size_bytes >= 1_048_576:
-        return f"{size_bytes / 1_048_576:.2f} MB"
-    elif size_bytes >= 1_024:
-        return f"{size_bytes / 1_024:.2f} KB"
-    else:
-        return f"{size_bytes} B"
+    """Shared with the manifest diffs, so units match everywhere (KiB/MiB/GiB)."""
+    return sf.format_size(size_bytes)
 
 
 EXACT_RELEASE_PRECISIONS = {"date_full"}
@@ -236,40 +234,21 @@ def fetch_advance_access(appid: int) -> Optional[int]:
         return None
 
 
-def fetch_build_id_only(appid: int) -> tuple:
-    """Fetch only build ID and timestamp for regular check cycles."""
-    try:
-        r = _http().get(
-            f"https://api.steamcmd.net/v1/info/{appid}",
-            headers=HEADERS, timeout=10
-        )
-        data = r.json()
-        public_branch = (
-            data.get("data", {})
-                .get(str(appid), {})
-                .get("depots", {})
-                .get("branches", {})
-                .get("public", {})
-        )
-        build_id = public_branch.get("buildid")
-        timeupdated = public_branch.get("timeupdated")
-        return str(build_id) if build_id else None, int(timeupdated) if timeupdated else None
-    except Exception:
-        return None, None
+def parse_build(appinfo: dict) -> tuple:
+    """Build ID and push timestamp from a PICS appinfo (regular check cycles)."""
+    return build_of(appinfo)
 
 
-def fetch_build_id(appid: int) -> tuple:
+def parse_depots(appid: int, appinfo: dict, dlc_appinfos: dict | None = None) -> tuple:
+    """Build ID, push time, tracked depot manifests and depot sizes.
+
+    Same filtering rules as before (global/allowlist/blacklist, language, OS,
+    sub-DLC merging) - only the data source changed from api.steamcmd.net to
+    PICS, which is where steamcmd.net got it from in the first place.
+    """
+    dlc_appinfos = dlc_appinfos or {}
     try:
-        r = _http().get(
-            f"https://api.steamcmd.net/v1/info/{appid}",
-            headers=HEADERS, timeout=10
-        )
-        data = r.json()
-        depots = (
-            data.get("data", {})
-                .get(str(appid), {})
-                .get("depots", {})
-        )
+        depots = depots_of(appinfo)
         public_branch = depots.get("branches", {}).get("public", {})
         build_id = public_branch.get("buildid")
         timeupdated = public_branch.get("timeupdated")
@@ -317,19 +296,10 @@ def fetch_build_id(appid: int) -> tuple:
             if size > 0:
                 depot_sizes[depot_id] = size
 
-        # Fetch and merge sub-DLC depots
+        # Merge sub-DLC depots (their appinfo is fetched in the same PICS call)
         for dlc_appid in SUBDLC_APPIDS.get(str(appid), []):
             try:
-                r2 = _http().get(
-                    f"https://api.steamcmd.net/v1/info/{dlc_appid}",
-                    headers=HEADERS, timeout=10
-                )
-                dlc_data = r2.json()
-                dlc_depots = (
-                    dlc_data.get("data", {})
-                            .get(str(dlc_appid), {})
-                            .get("depots", {})
-                )
+                dlc_depots = depots_of(dlc_appinfos.get(int(dlc_appid), {}))
                 for depot_id, depot_info in dlc_depots.items():
                     if not depot_id.isdigit():
                         continue
@@ -359,19 +329,10 @@ def fetch_build_id(appid: int) -> tuple:
     except Exception:
         return None, None, {}, {}
 
-def get_dlc_appids_from_steamcmd(appid: int) -> list:
+def dlc_appids_from_pics(appinfo: dict) -> list:
+    """DLC app ids listed in a PICS appinfo's `extended.listofdlc`."""
     try:
-        r = _http().get(
-            f"https://api.steamcmd.net/v1/info/{appid}",
-            headers=HEADERS, timeout=10
-        )
-        data = r.json()
-        app_data = data.get("data", {}).get(str(appid), {})
-        extended = app_data.get("extended", {})
-        listofdlc = extended.get("listofdlc", "")
-        if not listofdlc:
-            return []
-        return [int(x) for x in listofdlc.split(",") if x.strip().isdigit()]
+        return dlc_ids(appinfo)
     except Exception:
         return []
 
@@ -422,11 +383,16 @@ def search_steam(query: str) -> list:
         return []
 
 
-def get_game_snapshot(appid: int) -> Optional[dict]:
+def build_snapshot(appid: int, appinfo: dict) -> Optional[dict]:
+    """Store-page data (name, Denuvo, header, release) plus the PICS build id.
+
+    Runs in the thread pool: the store API and the Denuvo scrape are blocking.
+    `appinfo` comes from PICS and is fetched by the caller.
+    """
     data = fetch_app_details(appid)
     if not data:
         return None
-    build_id, build_time = fetch_build_id_only(appid)
+    build_id, build_time = parse_build(appinfo)
     release = data.get("release_date", {})
     coming_soon = release.get("coming_soon", False)
     coming_soon = bool(coming_soon) if isinstance(coming_soon, bool) else coming_soon == "true"
@@ -561,6 +527,48 @@ def build_denuvo_embed(appid: int, change_type: str, old: dict, new: dict) -> di
     return embed
 
 
+def _add_file_change_fields(embed: discord.Embed, diffs: list) -> None:
+    """Add 'Changed depots' and 'Changed files' fields from manifest diffs."""
+    if not diffs:
+        return
+
+    summary = sf.depot_summary_lines(diffs)
+    if summary:
+        embed.add_field(name="\u200b", value="\u200b", inline=False)
+        embed.add_field(
+            name="Changed Depots", value="\n".join(summary)[:1024], inline=False
+        )
+
+    blocks, truncated = sf.changed_files_blocks(diffs)
+    if not blocks:
+        return
+    for i, block in enumerate(blocks):
+        suffix = (
+            "\n*Full list in the attached changelist.*"
+            if truncated and i == len(blocks) - 1
+            else ""
+        )
+        embed.add_field(
+            name="Changed Files" if i == 0 else "Changed Files (cont.)",
+            value=f"```diff\n{block}\n```{suffix}"[:1024],
+            inline=False,
+        )
+
+    if any(d.get("decrypted") is False and not d.get("error") for d in diffs):
+        embed.add_field(
+            name="\u200b",
+            value="-# Some file names are encrypted (no depot key known for that depot).",
+            inline=False,
+        )
+    skipped = next((d.get("skipped_depots") for d in diffs if d.get("skipped_depots")), 0)
+    if skipped:
+        embed.add_field(
+            name="\u200b",
+            value=f"-# {skipped} smaller changed depot(s) not diffed.",
+            inline=False,
+        )
+
+
 def build_depot_embed(appid: int, old_build: str, new_build: str, new: dict) -> discord.Embed:
     name = new.get("name", f"AppID {appid}")
     url = f"https://store.steampowered.com/app/{appid}/"
@@ -584,6 +592,7 @@ def build_depot_embed(appid: int, old_build: str, new_build: str, new: dict) -> 
         embed.add_field(name="\u200b", value="\u200b", inline=False)
         embed.add_field(name="Build Pushed", value=f"<t:{new['build_time']}:T>", inline=True)
         embed.add_field(name="Patch Notes", value=f"[View on SteamDB](https://steamdb.info/patchnotes/{new_build})", inline=True)
+    _add_file_change_fields(embed, new.get("file_diffs") or [])
     if new.get("header"):
         embed.set_thumbnail(url=new["header"])
     embed.set_footer(text=f"AppID {appid} • DenuvoWatch")
@@ -840,6 +849,44 @@ class DenuvoWatch(commands.Cog):
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="denuvowatch")
         self._io_sem = asyncio.Semaphore(4)
 
+        # Everything that has to reach Steam goes through the Node sidecar,
+        # which connects over WebSocket (see steam_bridge.py and sidecar/).
+        self.steam = SteamBridge(
+            self.session,
+            base_url=os.environ.get("DENUVOWATCH_SIDECAR_URL", "http://127.0.0.1:8731"),
+            token=os.environ.get("DENUVOWATCH_SIDECAR_TOKEN", ""),
+            log=print,
+        )
+        # Coalesce a burst of PICS changelists for the same app into one check.
+        self._pending_pics_checks: dict[str, asyncio.Task] = {}
+        self._pics_debounce = 5.0
+
+    # ── PICS helpers ─────────────────────────────────────────────────────
+    async def _appinfo_many(self, appids) -> dict:
+        """PICS appinfo for several apps in one request ({} on failure)."""
+        try:
+            return await self.steam.app_info_many(appids)
+        except SidecarUnavailable as e:
+            print(f"[DenuvoWatch][WARN] {e}")
+            return {}
+        except Exception as e:
+            print(f"[DenuvoWatch][WARN] app info failed: {e}")
+            return {}
+
+    async def _snapshot(self, appid: int) -> Optional[dict]:
+        """Full game snapshot: PICS build data + store page (name/Denuvo/release)."""
+        appinfo = (await self._appinfo_many([appid])).get(int(appid), {})
+        return await self._run_in_pool(build_snapshot, appid, appinfo)
+
+    async def _depot_snapshot(self, appid: int) -> tuple:
+        """(build_id, build_time, manifests, depot_sizes) for an app, via PICS.
+
+        Sub-DLC app info is requested in the same PICS call.
+        """
+        wanted = [int(appid)] + [int(x) for x in SUBDLC_APPIDS.get(str(appid), [])]
+        infos = await self._appinfo_many(wanted)
+        return parse_depots(appid, infos.get(int(appid), {}), infos)
+
     async def _run_in_pool(self, func, *args, **kwargs):
         """Run blocking Steam/HTTP work inside DenuvoWatch's bounded executor."""
         loop = asyncio.get_running_loop()
@@ -859,9 +906,12 @@ class DenuvoWatch(commands.Cog):
             self.check_games_loop.cancel()
         if self.release_clock_loop.is_running():
             self.release_clock_loop.cancel()
+        if self.pics_changes_loop.is_running():
+            self.pics_changes_loop.cancel()
         for task in (
             *self._pending_denuvo_confirms.values(),
             *self._pending_release_confirms.values(),
+            *self._pending_pics_checks.values(),
         ):
             task.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -869,6 +919,29 @@ class DenuvoWatch(commands.Cog):
 
     async def _startup_sequence(self):
         await self.bot.wait_until_red_ready()
+
+        # The sidecar holds the Steam connection; wait briefly for it to come up.
+        for attempt in range(6):
+            health = await self.steam.health()
+            if health.get("connected"):
+                keys = ", ".join(self.steam.key_sources) or "none"
+                print(f"[DenuvoWatch] Sidecar connected to Steam (depot keys: {keys})")
+                break
+            if attempt == 0:
+                print(f"[DenuvoWatch] Waiting for the sidecar at {self.steam.base_url}…")
+            await asyncio.sleep(10)
+        else:
+            print(
+                f"[DenuvoWatch][WARN] Sidecar not ready: {self.steam.last_error}. "
+                "Checks will be skipped until it is. Is the service running?"
+            )
+        # Drop whatever changes queued while the bot was down; the periodic
+        # scan below picks up anything that actually moved.
+        try:
+            await self.steam.changes_since()
+        except Exception:
+            pass
+
         games = await self.config.games()
         if games:
             print("[DenuvoWatch] Running startup forcecheck…")
@@ -880,6 +953,52 @@ class DenuvoWatch(commands.Cog):
         if not self.release_clock_loop.is_running():
             self.release_clock_loop.start()
             print("[DenuvoWatch] Release clock started (every 1 min)")
+        if not self.pics_changes_loop.is_running():
+            self.pics_changes_loop.start()
+            print("[DenuvoWatch] PICS changelist watch started (every 30 s)")
+
+    # ── PICS changelist watch ─────────────────────────────────────────────
+    @tasks.loop(seconds=30)
+    async def pics_changes_loop(self):
+        """Near-instant updates: ask Steam which apps changed and check those.
+
+        The 10-minute loop stays on as a safety net.
+        """
+        try:
+            if not self.steam.connected:
+                health = await self.steam.health()
+                if not health.get("connected"):
+                    return
+            changed = await self.steam.changes_since()
+        except SidecarUnavailable:
+            return
+        except Exception as e:
+            print(f"[DenuvoWatch][WARN] changelist failed: {e}")
+            return
+        if not changed:
+            return
+        games = await self._load_games()
+        for appid_str in changed & set(games.keys()):
+            self._queue_pics_check(appid_str)
+
+    def _queue_pics_check(self, appid_str: str):
+        """Debounce a burst of changelists for one app into a single check."""
+        if appid_str in self._pending_pics_checks:
+            return
+
+        async def runner():
+            try:
+                await asyncio.sleep(self._pics_debounce)
+                print(f"[DenuvoWatch] PICS reports a change for {appid_str}, checking…")
+                await self.check_games_internal(appids=[appid_str])
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                print(f"[DenuvoWatch][ERROR] PICS check for {appid_str} failed: {e}")
+            finally:
+                self._pending_pics_checks.pop(appid_str, None)
+
+        self._pending_pics_checks[appid_str] = asyncio.create_task(runner())
 
     # ── owner-only check ──────────────────────────────────────────────────
     def owner_only():
@@ -942,7 +1061,7 @@ class DenuvoWatch(commands.Cog):
             if appid_str in (gconf.get("watched_appids") or [])
         }
 
-    async def _dispatch_change(self, appid_str: str, embed, *, mention: bool = False, denuvo_only: bool = False):
+    async def _dispatch_change(self, appid_str: str, embed, *, mention: bool = False, denuvo_only: bool = False, attachments=None):
         """Send an embed to every guild watching `appid_str`, each to its own
         notify channel (pinging that guild's role/user when `mention` is set).
         Guilds with denuvo_mode off skip `denuvo_only` embeds and get a
@@ -966,8 +1085,16 @@ class DenuvoWatch(commands.Cog):
                     plain_embed = self._strip_denuvo(embed)
                 out = plain_embed
             content = self._mention_from(gconf) if mention else None
+            # A discord.File's stream is consumed on send, so build fresh ones
+            # per guild from the raw bytes.
+            files = [
+                discord.File(io.BytesIO(data), filename=name)
+                for name, data in (attachments or [])
+            ]
             try:
-                await channel.send(content=content, embed=out, allowed_mentions=allowed)
+                await channel.send(
+                    content=content, embed=out, files=files, allowed_mentions=allowed
+                )
             except Exception as e:
                 print(f"[DenuvoWatch][WARN] dispatch to guild {gid} failed: {e}")
 
@@ -1026,7 +1153,7 @@ class DenuvoWatch(commands.Cog):
             await asyncio.sleep(120)
             appid = int(appid_str)
 
-            recheck = await self._run_in_pool(get_game_snapshot, appid)
+            recheck = await self._snapshot(appid)
             if recheck is None:
                 return
 
@@ -1075,7 +1202,7 @@ class DenuvoWatch(commands.Cog):
             await asyncio.sleep(120)
             appid = int(appid_str)
 
-            recheck = await self._run_in_pool(get_game_snapshot, appid)
+            recheck = await self._snapshot(appid)
             if recheck is None:
                 return
             if recheck.get("coming_soon"):
@@ -1161,27 +1288,35 @@ class DenuvoWatch(commands.Cog):
             print(f"[DenuvoWatch][ERROR] release clock crashed: {e}")
 
     # ── background check ─────────────────────────────────────────────────
-    async def check_games_internal(self, full_refresh: bool = False, scope=None) -> bool:
+    async def check_games_internal(self, full_refresh: bool = False, scope=None, appids=None) -> bool:
         """Serialised entry point so overlapping scans can't double-notify
         or overwrite each other's saves."""
         async with self._check_lock:
-            return await self._check_games_locked(full_refresh=full_refresh, scope=scope)
+            return await self._check_games_locked(full_refresh=full_refresh, scope=scope, appids=appids)
 
-    async def _check_games_locked(self, full_refresh: bool = False, scope=None) -> bool:
+    async def _check_games_locked(self, full_refresh: bool = False, scope=None, appids=None) -> bool:
         """Scan watched games and fan out notifications.
 
         `scope=None` scans every game in the master store (background loop).
         `scope=<guild>` scans only the appids that guild watches (dforcecheck).
+        `appids=[...]` scans just those apps (PICS changelist hits).
         Detected changes are always dispatched to *all* guilds watching the
         affected appid, regardless of scope.
         """
         changes = False
+        if not self.steam.connected:
+            await self.steam.health()
+        if not self.steam.connected:
+            print(f"[DenuvoWatch] Sidecar unavailable ({self.steam.last_error}) — skipping this check.")
+            return False
         try:
             games = await self._load_games()
             if not games:
                 return False
 
-            if scope is not None:
+            if appids is not None:
+                target_ids = [str(a) for a in appids if str(a) in games]
+            elif scope is not None:
                 watched = set(await self.config.guild(scope).watched_appids())
                 target_ids = [a for a in games if a in watched]
             else:
@@ -1192,9 +1327,21 @@ class DenuvoWatch(commands.Cog):
 
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Checking {len(target_ids)} games…")
 
+            # One PICS request covers every app in scope (plus their sub-DLCs),
+            # instead of one HTTP call per game as before.
+            wanted = [int(a) for a in target_ids]
+            for a in target_ids:
+                wanted += [int(x) for x in SUBDLC_APPIDS.get(a, [])]
+            appinfos = await self._appinfo_many(wanted)
+            if not appinfos:
+                print("[DenuvoWatch] PICS returned nothing — skipping this check.")
+                return False
+
             async def check_single(i, appid_str):
                 await asyncio.sleep(i * 0.05)
-                new = await self._run_in_pool(get_game_snapshot, int(appid_str))
+                new = await self._run_in_pool(
+                    build_snapshot, int(appid_str), appinfos.get(int(appid_str), {})
+                )
                 return appid_str, new
 
             raw = await asyncio.gather(
@@ -1245,7 +1392,9 @@ class DenuvoWatch(commands.Cog):
                 build_actually_changed = False 
                 if old_build and new_build and old_build != new_build:
                     changed_appids.add(appid_str)
-                    _, _, new_manifests, new_depot_sizes = await self._run_in_pool(fetch_build_id, appid)
+                    _, _, new_manifests, new_depot_sizes = parse_depots(
+                        appid, appinfos.get(appid, {}), appinfos
+                    )
                     old_manifests = old.get("manifests", {})
                     if new_manifests != old_manifests:
                         build_actually_changed = True
@@ -1254,10 +1403,28 @@ class DenuvoWatch(commands.Cog):
                         new["old_build_size_bytes"] = old_total_bytes
                         new["new_build_size_bytes"] = new_total_bytes
 
+                        # Exact file changes: download the old and new manifest
+                        # of every changed depot and diff them file by file.
+                        try:
+                            diffs = await self.steam.diff_depots(
+                                appid,
+                                old_manifests,
+                                new_manifests,
+                                depot_sizes=new_depot_sizes,
+                            )
+                        except Exception as e:
+                            print(f"[DenuvoWatch][WARN] file diff for {appid} failed: {e}")
+                            diffs = []
+                        new["file_diffs"] = diffs
+
                         await self._dispatch_change(
                             appid_str,
                             build_depot_embed(appid, old_build, new_build, new),
                             mention=True,
+                            attachments=sf.changelist_attachments(
+                                appid, new_build, diffs, new.get("name", ""),
+                                previous_build_id=old_build,
+                            ),
                         )
                         changes = True
 
@@ -1365,11 +1532,12 @@ class DenuvoWatch(commands.Cog):
             if full_refresh:
                 refresh_targets = [a for a in target_ids if a not in changed_appids]
 
-                async def refresh_single(appid_str):
-                    _, _, manifests, depot_sizes = await self._run_in_pool(fetch_build_id, int(appid_str))
-                    return appid_str, manifests, depot_sizes
-
-                refresh_results = await asyncio.gather(*[refresh_single(a) for a in refresh_targets])
+                # The appinfo for every target is already in hand from the one
+                # PICS request above, so this is pure parsing — no extra calls.
+                refresh_results = [
+                    (a, *parse_depots(int(a), appinfos.get(int(a), {}), appinfos)[2:])
+                    for a in refresh_targets
+                ]
 
                 for appid_str, manifests, depot_sizes in refresh_results:
                     if manifests:
@@ -1425,12 +1593,12 @@ class DenuvoWatch(commands.Cog):
             # Already tracked by another guild — just subscribe, no API call.
             entry = games[appid_str]
         else:
-            snapshot = await self._run_in_pool(get_game_snapshot, appid)
+            snapshot = await self._snapshot(appid)
             if snapshot is None:
                 await send_func(f"❌ Couldn't fetch data for AppID `{appid}`.")
                 return
 
-            _, _, manifests, depot_sizes = await self._run_in_pool(fetch_build_id, appid)
+            _, _, manifests, depot_sizes = await self._depot_snapshot(appid)
 
             entry = {
                 "name": snapshot["name"],
@@ -1495,23 +1663,16 @@ class DenuvoWatch(commands.Cog):
             for name in matches[:25]
         ]
 
-    async def fetch_dlc_depots_info(self, dlc_appid: int) -> dict[str, int]:
+    @staticmethod
+    def dlc_depot_sizes(app_data: dict) -> dict[str, int]:
+        """Depot sizes of one DLC app, from its PICS appinfo."""
         depot_sizes = {}
         try:
-            r = await self._run_in_pool(
-                _http().get,
-                f"https://api.steamcmd.net/v1/info/{dlc_appid}",
-                headers=HEADERS,
-                timeout=10,
-            )
-            data = r.json()
-            app_data = data.get("data", {}).get(str(dlc_appid), {})
-
-            app_type = app_data.get("common", {}).get("type", "").lower()
+            app_type = (app_data.get("common", {}) or {}).get("type", "").lower()
             if app_type != "dlc":
                 return depot_sizes  # skip demos, base-game cross-refs, tools, etc.
 
-            dlc_depots = app_data.get("depots", {})
+            dlc_depots = depots_of(app_data)
             if not dlc_depots:
                 return depot_sizes
 
@@ -1544,23 +1705,21 @@ class DenuvoWatch(commands.Cog):
 
     async def get_total_size_with_dlc(self, appid: int) -> tuple[int, dict[str, int]]:
         """Dynamic DLC size lookup used exclusively for ad-hoc / unwatched checks."""
-        # 1. Base game depots (via fetch_build_id which includes SUBDLC_APPIDS)
-        _, _, _, base_depots = await self._run_in_pool(fetch_build_id, appid)
+        # 1. Base game depots (includes SUBDLC_APPIDS)
+        _, _, _, base_depots = await self._depot_snapshot(appid)
         depot_sizes = dict(base_depots)
 
-        # 2. Discover all DLC AppIDs
+        # 2. Discover all DLC AppIDs (store page + PICS listofdlc)
         details = await self._run_in_pool(fetch_app_details, appid)
-        store_dlc_ids = set((details or {}).get("dlc", []))
-        steamcmd_dlc_ids = set(await self._run_in_pool(get_dlc_appids_from_steamcmd, appid))
-        all_dlc_ids = store_dlc_ids | steamcmd_dlc_ids
+        base_info = (await self._appinfo_many([appid])).get(int(appid), {})
+        store_dlc_ids = {int(x) for x in (details or {}).get("dlc", []) if str(x).isdigit()}
+        all_dlc_ids = store_dlc_ids | set(dlc_appids_from_pics(base_info))
 
-        # 3. Fetch sizes for all discovered DLCs concurrently
+        # 3. One PICS request for every DLC, instead of one HTTP call each
         if all_dlc_ids:
-            tasks = [self.fetch_dlc_depots_info(d) for d in all_dlc_ids]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for dlc_sizes in results:
-                if isinstance(dlc_sizes, dict):
-                    depot_sizes.update(dlc_sizes)
+            dlc_infos = await self._appinfo_many(sorted(all_dlc_ids))
+            for dlc_info in dlc_infos.values():
+                depot_sizes.update(self.dlc_depot_sizes(dlc_info))
 
         total_bytes = sum(depot_sizes.values())
         return total_bytes, depot_sizes
@@ -1580,7 +1739,7 @@ class DenuvoWatch(commands.Cog):
         async with ctx.typing():
             if query.isdigit():
                 appid = int(query)
-                snapshot = await self._run_in_pool(get_game_snapshot, appid)
+                snapshot = await self._snapshot(appid)
                 if snapshot is None:
                     await ctx.send(f"❌ Couldn't find a game with AppID `{appid}`.")
                     return
@@ -1817,7 +1976,7 @@ class DenuvoWatch(commands.Cog):
                     "advance_access_ts": stored.get("advance_access_ts"),
                 }
             else:
-                snapshot = await self._run_in_pool(get_game_snapshot, appid)
+                snapshot = await self._snapshot(appid)
                 if snapshot is None:
                     await ctx.send(f"❌ Couldn't fetch data for AppID `{appid}`.")
                     return
@@ -2046,6 +2205,73 @@ class DenuvoWatch(commands.Cog):
 
     @ddepots.autocomplete("query")
     async def ddepots_query_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._game_name_autocomplete(interaction, current)
+
+    @commands.hybrid_command(name="dkeys")
+    @discord.app_commands.describe(query="Game name or AppID")
+    async def dkeys(self, ctx: commands.Context, *, query: str):
+        """Show which tracked depots have a decryption key (for readable filenames)."""
+        if not await self._require_guild(ctx):
+            return
+        query = query.strip("\"' \t\r\n")
+        games = await self._guild_games(ctx.guild)
+
+        appid = None
+        if query.isdigit() and query in games:
+            appid = int(query)
+        else:
+            query_norm = normalize_game_name(query)
+            for appid_str, info in games.items():
+                if query_norm in normalize_game_name(info["name"]):
+                    appid = int(appid_str)
+                    break
+        if appid is None:
+            await ctx.send(f"❌ `{query}` not found in this server's watchlist.")
+            return
+
+        info = games[str(appid)]
+        manifests = info.get("manifests", {})
+        if not manifests:
+            await ctx.send("No depot data recorded yet — run `dforcecheck` first.")
+            return
+
+        async with ctx.typing():
+            try:
+                known = await self.steam.keys_status(manifests.keys())
+            except Exception as e:
+                await ctx.send(f"❌ Could not ask the sidecar about depot keys: `{e}`")
+                return
+            lines, have = [], 0
+            for depot_id in sorted(
+                manifests, key=lambda d: -int(info.get("depot_sizes", {}).get(d, 0) or 0)
+            ):
+                has_key = known.get(str(depot_id), False)
+                have += 1 if has_key else 0
+                size = info.get("depot_sizes", {}).get(depot_id)
+                size_str = f" • `{format_size(int(size))}`" if size else ""
+                lines.append(f"{'🔓' if has_key else '🔒'} Depot `{depot_id}`{size_str}")
+
+        embed = discord.Embed(
+            title=f"🔑 Depot Keys — {info['name']}",
+            description="\n".join(lines)[:4096],
+            color=discord.Color.green() if have == len(manifests) else discord.Color.orange(),
+        )
+        embed.add_field(name="Keys Available", value=f"{have}/{len(manifests)} tracked depots", inline=True)
+        if have < len(manifests):
+            embed.add_field(
+                name="\u200b",
+                value=(
+                    "-# Depots without a key still get correct file counts and sizes, "
+                    "but their paths show as `<encrypted:…>`. Add keys to "
+                    "`depotkeys.local.json` in the sidecar's data folder."
+                ),
+                inline=False,
+            )
+        embed.set_footer(text=f"AppID {appid} • DenuvoWatch")
+        await ctx.send(embed=embed)
+
+    @dkeys.autocomplete("query")
+    async def dkeys_query_autocomplete(self, interaction: discord.Interaction, current: str):
         return await self._game_name_autocomplete(interaction, current)
 
     @commands.command(name="dexport")

@@ -1,0 +1,118 @@
+// Depot decryption keys: needed to turn encrypted manifest filenames back
+// into real paths. Sources, lowest priority first:
+//   1. STEAM_DEPOT_KEYS_URL - {"<depotId>": "<hex>"} JSON (default: api.993499094.xyz),
+//      cached on disk. The list has ~240k entries, so it is never fully parsed
+//      into memory: lookups read the cached file on demand and keep only the
+//      keys actually used (matters on small game panels with a 100 MB RAM cap).
+//   2. a JSON keys file: { "<depotId>": "<hex>" }
+//   3. STEAM_DEPOT_KEYS env: "<depotId>:<hex>,<depotId>:<hex>"
+import fs from "node:fs";
+import path from "node:path";
+
+const KEY_RE = /^[0-9a-f]{64}$/i;
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_DEPOT_KEYS_URL = "https://api.993499094.xyz/depotkeys.json";
+
+/** Keep only well-formed entries of a {"<depotId>": "<hex>"} object. */
+export function parseDepotKeysJson(parsed) {
+  const keys = {};
+  for (const [depotId, key] of Object.entries(parsed ?? {})) {
+    if (/^\d+$/.test(depotId) && typeof key === "string" && KEY_RE.test(key)) {
+      keys[depotId] = key.toLowerCase();
+    }
+  }
+  return keys;
+}
+
+export function depotKeysFromEnv(value) {
+  const keys = {};
+  for (const pair of (value ?? "").split(",")) {
+    const [id, key] = pair.split(":").map((s) => s?.trim());
+    if (id && key && /^\d+$/.test(id) && KEY_RE.test(key)) keys[id] = key.toLowerCase();
+  }
+  return keys;
+}
+
+/**
+ * Object that serves keys from an in-memory override map and falls back to the
+ * cached JSON file per depot id. The file text is read, searched and released
+ * per miss, so it never stays in memory.
+ */
+function createKeyLookup({ cacheFile, overrides }) {
+  if (!cacheFile) return { ...overrides };
+  const known = { ...overrides };
+  return new Proxy(known, {
+    get(target, prop, receiver) {
+      if (typeof prop !== "string" || !/^\d+$/.test(prop)) return Reflect.get(target, prop, receiver);
+      if (prop in target) return target[prop];
+      let text;
+      try {
+        text = fs.readFileSync(cacheFile, "utf8");
+      } catch {
+        return undefined;
+      }
+      const match = text.match(new RegExp(`"${prop}"\\s*:\\s*"([0-9a-fA-F]{64})"`));
+      if (!match) return undefined;
+      const value = match[1].toLowerCase();
+      target[prop] = value; // keep the few keys that are actually used
+      return value;
+    },
+  });
+}
+
+async function ensureRemoteDepotKeys(url, cacheFile, warn, fetchImpl) {
+  if (cacheFile && fs.existsSync(cacheFile)) {
+    const age = Date.now() - fs.statSync(cacheFile).mtimeMs;
+    if (age < CACHE_TTL_MS) return { source: "cache" };
+  }
+  try {
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(120_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const parsed = JSON.parse(text); // validate before caching
+    if (cacheFile) {
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(cacheFile, text);
+      return { source: "remote" };
+    }
+    return { source: "remote", parsed };
+  } catch (error) {
+    warn(`Could not download depot keys from ${url}: ${error.message}`);
+    if (cacheFile && fs.existsSync(cacheFile)) return { source: "stale cache" };
+    return { source: null };
+  }
+}
+
+/**
+ * Collect depot keys from all configured sources. Specific sources (env, file)
+ * override the shared remote list.
+ * @returns {Promise<{keys: Record<string,string>, sources: string[]}>}
+ */
+export async function loadDepotKeys(
+  { env = process.env, keysFile, cacheFile, keysUrl = DEFAULT_DEPOT_KEYS_URL, fetchImpl = fetch, warn = () => {} } = {}
+) {
+  const sources = [];
+  let remoteKeys = {};
+
+  if (keysUrl) {
+    const remote = await ensureRemoteDepotKeys(keysUrl, cacheFile, warn, fetchImpl);
+    if (remote.source) sources.push(`depotkeys.json (${remote.source})`);
+    if (remote.parsed) remoteKeys = parseDepotKeysJson(remote.parsed);
+  }
+
+  let fileKeys = {};
+  if (keysFile && fs.existsSync(keysFile)) {
+    try {
+      fileKeys = parseDepotKeysJson(JSON.parse(fs.readFileSync(keysFile, "utf8")));
+      if (Object.keys(fileKeys).length > 0) sources.push(path.basename(keysFile));
+    } catch (e) {
+      warn(`Could not read depot keys file ${keysFile}: ${e.message}`);
+    }
+  }
+
+  const envKeys = depotKeysFromEnv(env.STEAM_DEPOT_KEYS);
+  if (Object.keys(envKeys).length > 0) sources.push("env");
+
+  const overrides = { ...remoteKeys, ...fileKeys, ...envKeys };
+  return { keys: createKeyLookup({ cacheFile: keysUrl ? cacheFile : undefined, overrides }), sources };
+}

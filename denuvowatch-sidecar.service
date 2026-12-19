@@ -1,0 +1,39 @@
+# DenuvoWatch Steam sidecar.
+#
+#   sudo cp denuvowatch-sidecar.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now denuvowatch-sidecar
+#   journalctl -u denuvowatch-sidecar -f
+#
+# Edit User, WorkingDirectory and the data path to match your VPS.
+[Unit]
+Description=DenuvoWatch Steam sidecar (PICS over WebSocket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sablinova
+WorkingDirectory=/opt/denuvowatch-sidecar
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=10
+Environment=NODE_ENV=production
+Environment=SIDECAR_HOST=127.0.0.1
+Environment=SIDECAR_PORT=8731
+Environment=SIDECAR_DATA=/opt/denuvowatch-sidecar/data
+# Uncomment to require a shared token; set the same value in the bot's
+# DENUVOWATCH_SIDECAR_TOKEN environment variable.
+#Environment=SIDECAR_TOKEN=change-me
+# Request codes for depots the anonymous account does not own.
+Environment=MANIFEST_PROVIDER_URL=https://gmrc.wudrm.com
+
+# Hardening: it only needs outbound network and its own data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/denuvowatch-sidecar/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+{
+  "name": "denuvowatch-sidecar",
+  "version": "1.0.0",
+  "description": "Steam PICS and manifest service for the DenuvoWatch Red cog. Talks to Steam over WebSocket via steam-user.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "steam-user": "^5.3.0" }
+}
