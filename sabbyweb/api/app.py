@@ -60,6 +60,17 @@ from .owner_controls import (
     patch_owner_bot_profile,
     patch_owner_bot_settings,
 )
+from .voice_panel import (
+    VoiceForbiddenError,
+    VoiceValidationError,
+    build_voice_overview,
+    list_edge_tts_voices,
+    patch_voice_settings,
+    run_voice_channel_action,
+    search_fish_audio_models,
+    synthesize_voice_preview,
+    user_has_any_voice_access,
+)
 
 log = logging.getLogger("red.sablinova.sabbyweb.api")
 
@@ -1048,6 +1059,122 @@ def build_app(cog: Any) -> web.Application:
         log.info("[SabbyWeb] User %s sent embed in guild %s channel %s", sess["uid"], guild.id, res.get("channel_id"))
         return web.json_response(res)
 
+    # ── Voice Panel Routes ──────────────────────────────────────────────────
+
+    async def handle_voice_state(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        data = await build_voice_overview(cog.bot, sess["uid"], is_owner=is_owner)
+        return web.json_response(data)
+
+    async def handle_voice_patch_settings(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"voice_write:{sess['uid']}", capacity=20.0, refill_per_sec=0.4)
+        try:
+            guild_id = int(request.match_info["guild_id"])
+        except ValueError:
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+        body = await _read_json_body(request)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        try:
+            updated = await patch_voice_settings(cog.bot, sess["uid"], guild_id, body, is_owner=is_owner)
+            return web.json_response(updated)
+        except VoiceForbiddenError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Voice settings patch failed: %s", exc, exc_info=True)
+            return web.json_response({"error": f"Failed updating voice settings: {exc}"}, status=500)
+
+    async def handle_voice_action(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"voice_action:{sess['uid']}", capacity=10.0, refill_per_sec=0.2)
+        try:
+            guild_id = int(request.match_info["guild_id"])
+        except ValueError:
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+        body = await _read_json_body(request)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        try:
+            res = await run_voice_channel_action(cog.bot, sess["uid"], guild_id, body, is_owner=is_owner)
+            return web.json_response(res)
+        except VoiceForbiddenError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Voice action failed: %s", exc, exc_info=True)
+            return web.json_response({"error": f"Voice action failed: {exc}"}, status=500)
+
+    async def handle_voice_fish_search(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        if not await user_has_any_voice_access(cog.bot, sess["uid"], is_owner=is_owner):
+            return web.json_response({"error": "Admin or whitelist access required for voice search."}, status=403)
+        _enforce_rate_limit(request, f"voice_search:{sess['uid']}", capacity=25.0, refill_per_sec=0.5)
+        try:
+            page = int(request.query.get("page", "1") or "1")
+            page_size = int(request.query.get("page_size", "12") or "12")
+        except ValueError:
+            page, page_size = 1, 12
+        self_only = request.query.get("self", "").lower() in ("1", "true", "yes")
+        try:
+            res = await search_fish_audio_models(
+                cog.bot,
+                query=request.query.get("q", ""),
+                language=request.query.get("language", ""),
+                sort_by=request.query.get("sort_by", "score"),
+                page=page,
+                page_size=page_size,
+                self_only=self_only,
+                is_owner=is_owner,
+            )
+            return web.json_response(res)
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Fish Audio model search failed: %s", exc, exc_info=True)
+            return web.json_response({"error": "Fish Audio search temporarily unavailable."}, status=502)
+
+    async def handle_voice_edge_voices(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        if not await user_has_any_voice_access(cog.bot, sess["uid"], is_owner=is_owner):
+            return web.json_response({"error": "Admin or whitelist access required for voice catalog."}, status=403)
+        try:
+            res = await list_edge_tts_voices(
+                query=request.query.get("q", ""),
+                language=request.query.get("language", ""),
+                gender=request.query.get("gender", ""),
+            )
+            return web.json_response(res)
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_voice_preview(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        if not await user_has_any_voice_access(cog.bot, sess["uid"], is_owner=is_owner):
+            return web.json_response({"error": "Admin or whitelist access required for audio preview."}, status=403)
+        _enforce_rate_limit(request, f"voice_preview:{sess['uid']}", capacity=8.0, refill_per_sec=0.15)
+        body = await _read_json_body(request)
+        try:
+            audio_bytes = await synthesize_voice_preview(cog.bot, body)
+            return web.Response(
+                body=audio_bytes,
+                content_type="audio/mpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Voice preview failed: %s", exc, exc_info=True)
+            return web.json_response({"error": "Audio preview failed."}, status=502)
+
     # ── Owner-Only Routes ────────────────────────────────────────────────────
 
     async def _require_owner(request: web.Request) -> Dict[str, int]:
@@ -1242,6 +1369,12 @@ def build_app(cog: Any) -> web.Application:
     app.router.add_get("/guilds/{guild_id}/community", handle_get_guild_community)
     app.router.add_patch("/guilds/{guild_id}/community", handle_patch_guild_community)
     app.router.add_post("/guilds/{guild_id}/embeds/send", handle_post_guild_embed_send)
+    app.router.add_get("/voice/state", handle_voice_state)
+    app.router.add_patch("/voice/guilds/{guild_id}/settings", handle_voice_patch_settings)
+    app.router.add_post("/voice/guilds/{guild_id}/action", handle_voice_action)
+    app.router.add_get("/voice/fish/models", handle_voice_fish_search)
+    app.router.add_get("/voice/edge/voices", handle_voice_edge_voices)
+    app.router.add_post("/voice/preview", handle_voice_preview)
     app.router.add_get("/owner/bot", handle_owner_bot_get)
     app.router.add_patch("/owner/bot/profile", handle_owner_bot_profile_patch)
     app.router.add_patch("/owner/bot/settings", handle_owner_bot_settings_patch)

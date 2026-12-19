@@ -1078,3 +1078,228 @@ async def test_expanded_cockpit_cogs_sync_and_validation(tmp_path):
         assert rep_store["active"] is True
         assert ar_store["mod_access"] is True
         assert mp_store["cycle_pins"] is True
+
+
+@pytest.mark.asyncio
+async def test_voice_panel_access_scope_search_and_preview(tmp_path):
+    """Verifies Voice Panel same-VC detection, whitelist/admin/owner gating, global-scope lock, preview, and Fish search."""
+    from unittest.mock import patch
+
+    cog, owner_uid, admin_uid, regular_uid, guild, stores = _make_mock_cog(tmp_path)
+    app = build_app(cog)
+    bot = cog.bot
+    gid = int(guild.id)
+
+    wl_uid = 333333333333333333
+    vc_ch = SimpleNamespace(
+        id=999888777666555444,
+        name="Lounge VC",
+        members=[
+            SimpleNamespace(id=wl_uid, name="whitelisted_pal", display_name="Pal", avatar=None, bot=False),
+            SimpleNamespace(id=regular_uid, name="guest", display_name="Guest", avatar=None, bot=False),
+            SimpleNamespace(id=882609655329742869, name="Project Sablinova", display_name="Sabby", avatar=None, bot=True),
+        ],
+    )
+    guild.voice_channels = [vc_ch]
+    guild.voice_client = SimpleNamespace(channel=vc_ch, is_connected=lambda: True)
+
+    orig_get_member = guild.get_member
+    wl_member = SimpleNamespace(
+        id=wl_uid,
+        name="whitelisted_pal",
+        display_name="Pal",
+        roles=[],
+        voice=SimpleNamespace(channel=vc_ch),
+        guild_permissions=SimpleNamespace(manage_guild=False, administrator=False),
+    )
+    reg_member = orig_get_member(regular_uid)
+    reg_member.voice = SimpleNamespace(channel=vc_ch)
+    reg_member.roles = []
+    guild.get_member = lambda uid: wl_member if uid == wl_uid else orig_get_member(uid)
+
+    # Wire SabbyCore config_manager voice state
+    sc = bot.get_cog("SabbyCore")
+    cm = sc.config_manager
+    global_voice = {
+        "fish_audio_api_key": "SUPER_SECRET_FISH_KEY",
+        "fish_audio_voice_id": "globalvoice1234",
+        "fish_audio_voice_title": "Global Default",
+        "fish_audio_model": "s2.1-pro-free",
+        "fish_audio_temperature": 0.7,
+        "fish_audio_speed": 1.0,
+        "fish_audio_volume": 0.0,
+        "fish_audio_latency": "normal",
+        "edge_tts_voice": "en-US-AvaNeural",
+        "voice_tts_provider": "fish_audio",
+        "voice_enabled": True,
+        "voice_text_mode": False,
+        "whitelist_users": [wl_uid],
+        "whitelist_roles": [],
+        "voice_tts_whitelist_users": [],
+        "voice_tts_whitelist_roles": [],
+    }
+    guild_voice_store = {"override_global": False}
+
+    class _CfgGroup:
+        def __init__(self, target):
+            self._t = target
+
+        async def all(self):
+            return dict(self._t)
+
+        async def set_raw(self, k, value):
+            self._t[k] = value
+
+    cm.config.all = AsyncMock(side_effect=lambda: dict(global_voice))
+    cm.config.guild_from_id = lambda _gid: _CfgGroup(guild_voice_store)
+
+    async def _eff(guild_id=None, channel_id=None):
+        merged = dict(global_voice)
+        if guild_id == gid and guild_voice_store.get("override_global"):
+            for k, v in guild_voice_store.items():
+                if v is not None and k != "override_global":
+                    merged[k] = v
+        return merged
+
+    async def _get_voice(guild_id=None, channel_id=None):
+        return await _eff(guild_id, channel_id)
+
+    def _target(scope, target_id):
+        return guild_voice_store if scope == "guild" else global_voice
+
+    def _set_field(key, val, scope="global", target_id=None):
+        t = _target(scope, target_id)
+        t[key] = val
+        if scope == "guild":
+            t["override_global"] = True
+
+    cm.get_effective_config = AsyncMock(side_effect=_eff)
+    cm.get_voice_settings = AsyncMock(side_effect=_get_voice)
+    cm.get_fish_audio_api_key = AsyncMock(side_effect=lambda: global_voice["fish_audio_api_key"])
+    cm.set_voice_tts_provider = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_tts_provider", v, scope, target_id))
+    cm.set_fish_audio_voice_id = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_voice_id", v, scope, target_id))
+    cm.set_fish_audio_voice_title = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_voice_title", v, scope, target_id))
+    cm.set_fish_audio_model = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_model", v, scope, target_id))
+    cm.set_fish_audio_temperature = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_temperature", v, scope, target_id))
+    cm.set_fish_audio_speed = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_speed", v, scope, target_id))
+    cm.set_fish_audio_volume = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_volume", v, scope, target_id))
+    cm.set_fish_audio_latency = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_latency", v, scope, target_id))
+    cm.set_edge_tts_voice = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("edge_tts_voice", v, scope, target_id))
+    cm.set_voice_text_mode = AsyncMock(side_effect=lambda v, guild_id=None: _set_field("voice_text_mode", v, "guild" if guild_id else "global", guild_id))
+    cm.reset_guild_voice_overrides = AsyncMock(side_effect=lambda _gid: guild_voice_store.clear())
+
+    sc.voice_manager = SimpleNamespace(
+        active_sinks={gid: object()},
+        busy_guilds=set(),
+        join_channel=AsyncMock(return_value=(guild.voice_client, "Joined Lounge VC")),
+        leave_channel=AsyncMock(return_value="Left Lounge VC"),
+        speak_text=AsyncMock(return_value=True),
+    )
+
+    # Mock preview MP3 generator
+    preview_file = tmp_path / "preview.mp3"
+    fake_tts = SimpleNamespace(
+        synthesize_fish_audio=AsyncMock(side_effect=lambda **kw: (preview_file.write_bytes(b"ID3FISHMP3"), str(preview_file))[1]),
+        synthesize_edge_tts=AsyncMock(side_effect=lambda **kw: (preview_file.write_bytes(b"ID3EDGEMP3"), str(preview_file))[1]),
+    )
+
+    reg_cookies, reg_headers = _auth_headers_and_cookies(regular_uid)
+    wl_cookies, wl_headers = _auth_headers_and_cookies(wl_uid)
+    own_cookies, own_headers = _auth_headers_and_cookies(owner_uid)
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. Non-whitelisted member sees unauthorized_in_call and cannot edit/preview/search
+        r_reg = await client.get("/voice/state", cookies=reg_cookies)
+        assert r_reg.status == 200
+        reg_json = await r_reg.json()
+        assert reg_json["guilds"] == []
+        assert reg_json["unauthorized_in_call"]["channel_name"] == "Lounge VC"
+        assert "global_settings" not in reg_json
+        assert (await client.get("/voice/fish/models?q=anime", cookies=reg_cookies)).status == 403
+        assert (await client.post("/voice/preview", cookies=reg_cookies, headers=reg_headers, json={"provider": "edge_tts"})).status == 403
+        assert (await client.patch(f"/voice/guilds/{gid}/settings", cookies=reg_cookies, headers=reg_headers, json={"scope": "guild", "settings": {"fish_audio_speed": 1.2}})).status == 403
+
+        # 2. Whitelisted user sees live same_vc, NO global_settings, NO secrets, can edit server ONLY
+        r_wl = await client.get("/voice/state", cookies=wl_cookies)
+        assert r_wl.status == 200
+        wl_text = await r_wl.text()
+        assert "SUPER_SECRET_FISH_KEY" not in wl_text
+        wl_json = await r_wl.json()
+        assert "global_settings" not in wl_json
+        assert len(wl_json["guilds"]) == 1
+        assert wl_json["guilds"][0]["live"]["same_vc"] is True
+        assert wl_json["guilds"][0]["live"]["listening"] is True
+        assert wl_json["guilds"][0]["access_role"] == "whitelisted"
+        assert wl_json["guilds"][0]["can_edit_global"] is False
+
+        r_wl_patch = await client.patch(
+            f"/voice/guilds/{gid}/settings",
+            cookies=wl_cookies,
+            headers=wl_headers,
+            json={
+                "scope": "guild",
+                "settings": {
+                    "voice_tts_provider": "fish_audio",
+                    "fish_audio_voice_id": "ba0b46292c6243afb5c722b5e81fb752",
+                    "fish_audio_voice_title": "Anime Witch",
+                    "fish_audio_speed": 1.15,
+                    "edge_tts_voice": "en-GB-SoniaNeural",
+                },
+            },
+        )
+        assert r_wl_patch.status == 200
+        assert guild_voice_store["fish_audio_voice_id"] == "ba0b46292c6243afb5c722b5e81fb752"
+        assert global_voice["fish_audio_voice_id"] == "globalvoice1234"  # untouched!
+
+        # Whitelisted user CANNOT touch global scope
+        r_wl_global = await client.patch(
+            f"/voice/guilds/{gid}/settings",
+            cookies=wl_cookies,
+            headers=wl_headers,
+            json={"scope": "global", "settings": {"fish_audio_speed": 1.5}},
+        )
+        assert r_wl_global.status == 403
+
+        # 3. Owner sees global_settings and can update global scope + live VC actions + preview
+        r_own = await client.get("/voice/state", cookies=own_cookies)
+        assert r_own.status == 200
+        own_json = await r_own.json()
+        assert own_json["global_settings"]["fish_audio_voice_id"] == "globalvoice1234"
+
+        r_own_g = await client.patch(
+            f"/voice/guilds/{gid}/settings",
+            cookies=own_cookies,
+            headers=own_headers,
+            json={"scope": "global", "settings": {"fish_audio_voice_id": "newglobal9999"}},
+        )
+        assert r_own_g.status == 200
+        assert global_voice["fish_audio_voice_id"] == "newglobal9999"
+
+        # Preview returns audio/mpeg and removes temp file
+        with patch("sabbyweb.api.voice_panel._find_tts_module", return_value=fake_tts):
+            r_prev = await client.post(
+                "/voice/preview",
+                cookies=wl_cookies,
+                headers=wl_headers,
+                json={"provider": "edge_tts", "edge_tts_voice": "en-US-AvaNeural", "text": "Testing voice preview!"},
+            )
+            assert r_prev.status == 200
+            assert r_prev.content_type == "audio/mpeg"
+            assert await r_prev.read() == b"ID3EDGEMP3"
+            assert not preview_file.exists()
+
+        # Live VC speak action works for authorized user
+        r_say = await client.post(
+            f"/voice/guilds/{gid}/action",
+            cookies=wl_cookies,
+            headers=wl_headers,
+            json={"action": "say", "text": "Hello voice chat!"},
+        )
+        assert r_say.status == 200
+        sc.voice_manager.speak_text.assert_awaited_once()
+
+        # Live Fish model search sanitizes untrusted sample URLs
+        from sabbyweb.api import voice_panel as vp
+        assert vp._safe_sample_url("https://platform.r2.fish.audio/task/abc.mp3") is not None
+        assert vp._safe_sample_url("https://evil.example/payload.mp3") is None
+        assert vp._safe_sample_url("http://platform.r2.fish.audio/insecure.mp3") is None
