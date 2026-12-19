@@ -1351,3 +1351,333 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
         captured_params.clear()
         await vp.search_fish_audio_models(bot, query="hero", language="en", gender="invalid", session=_FakeSess())
         assert "tag" not in captured_params
+
+
+@pytest.mark.asyncio
+async def test_voice_panel_m5_owner_gating_validation_telemetry_and_favorites(tmp_path):
+    """Verifies M5 voice API owner gating, bounds validation, zero branding, telemetry/mood/presence, LLM list, favorites, and reset preservation."""
+    import sys
+    import types
+
+    cog, owner_uid, admin_uid, regular_uid, guild, _stores = _make_mock_cog(tmp_path)
+    app = build_app(cog)
+    bot = cog.bot
+    gid = int(guild.id)
+
+    sc = bot.get_cog("SabbyCore")
+    cm = sc.config_manager
+
+    global_voice = {
+        "fish_audio_api_key": "SECRET_STUDIO_KEY_DO_NOT_LEAK",
+        "fish_audio_voice_id": "globalv1",
+        "fish_audio_voice_title": "Global Voice",
+        "fish_audio_model": "s2.1-pro-free",
+        "fish_audio_temperature": 0.7,
+        "fish_audio_speed": 1.0,
+        "fish_audio_volume": 0.0,
+        "fish_audio_latency": "balanced",
+        "edge_tts_voice": "en-US-AvaNeural",
+        "voice_tts_provider": "fish_audio",
+        "voice_enabled": True,
+        "voice_text_mode": False,
+        "voice_stt_model": "whisper-large-v3-turbo",
+        "voice_llm_model": "",
+        "voice_silence_timeout": 0.45,
+        "voice_vad_sensitivity": 0.5,
+        "voice_barge_in": False,
+        "voice_thinking_sounds": True,
+        "voice_backchannels": False,
+        "voice_mood_realism": True,
+        "voice_slang_normalization": True,
+        "voice_auto_leave_seconds": 180,
+        "voice_favorites": [],
+        "voice_recent": [],
+        "model": "gpt-6.2-sol",
+        "backup_models": ["gpt-6.2-astra"],
+    }
+    guild_voice_store: dict = {"override_global": False}
+    guild_favs: list = []
+    guild_recent: list = []
+    global_favs: list = []
+    global_recent: list = []
+
+    class _CfgGroup:
+        def __init__(self, target):
+            self._t = target
+
+        async def all(self):
+            return dict(self._t)
+
+        async def set_raw(self, k, value=None):
+            if value is None:
+                self._t.pop(k, None)
+            else:
+                self._t[k] = value
+
+    cm.config.all = AsyncMock(side_effect=lambda: dict(global_voice))
+    cm.config.guild_from_id = lambda _gid: _CfgGroup(guild_voice_store)
+
+    async def _eff(guild_id=None, channel_id=None):
+        merged = dict(global_voice)
+        if guild_id == gid and guild_voice_store.get("override_global"):
+            for k, v in guild_voice_store.items():
+                if v is not None and k != "override_global":
+                    merged[k] = v
+        return merged
+
+    def _set_field(key, val, scope="global", target_id=None):
+        if scope == "guild":
+            guild_voice_store[key] = val
+            guild_voice_store["override_global"] = True
+        else:
+            global_voice[key] = val
+
+    cm.get_effective_config = AsyncMock(side_effect=_eff)
+    cm.get_voice_settings = AsyncMock(side_effect=_eff)
+    cm.get_fish_audio_api_key = AsyncMock(return_value=global_voice["fish_audio_api_key"])
+    cm.set_voice_tts_provider = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_tts_provider", v, scope, target_id))
+    cm.set_fish_audio_voice_id = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_voice_id", v, scope, target_id))
+    cm.set_fish_audio_voice_title = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_voice_title", v, scope, target_id))
+    cm.set_fish_audio_model = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_model", v, scope, target_id))
+    cm.set_fish_audio_temperature = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_temperature", v, scope, target_id))
+    cm.set_fish_audio_speed = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_speed", v, scope, target_id))
+    cm.set_fish_audio_volume = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_volume", v, scope, target_id))
+    cm.set_fish_audio_latency = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("fish_audio_latency", v, scope, target_id))
+    cm.set_edge_tts_voice = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("edge_tts_voice", v, scope, target_id))
+    cm.set_voice_stt_model = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_stt_model", v, scope, target_id))
+    cm.set_voice_llm_model = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_llm_model", v, scope, target_id))
+    cm.set_voice_silence_timeout = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_silence_timeout", v, scope, target_id))
+    cm.set_voice_vad_sensitivity = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_vad_sensitivity", v, scope, target_id))
+    cm.set_voice_auto_leave_seconds = AsyncMock(side_effect=lambda v, scope="global", target_id=None: _set_field("voice_auto_leave_seconds", v, scope, target_id))
+    cm.set_voice_bool_option = AsyncMock(side_effect=lambda k, v, scope="global", target_id=None: _set_field(k, v, scope, target_id))
+    cm.set_voice_text_mode = AsyncMock(side_effect=lambda v, guild_id=None: _set_field("voice_text_mode", v, "guild" if guild_id else "global", guild_id))
+
+    async def _get_favs(scope="global", target_id=None):
+        return list(guild_favs if scope == "guild" else global_favs)
+
+    async def _add_fav(entry, scope="global", target_id=None):
+        lst = guild_favs if scope == "guild" else global_favs
+        lst[:] = [entry, *[x for x in lst if not (x["provider"] == entry["provider"] and x["id"] == entry["id"])]]
+        return list(lst)
+
+    async def _rem_fav(provider, vid, scope="global", target_id=None):
+        lst = guild_favs if scope == "guild" else global_favs
+        lst[:] = [x for x in lst if not (x["provider"] == provider and x["id"] == vid)]
+        return list(lst)
+
+    async def _get_rec(scope="global", target_id=None):
+        return list(guild_recent if scope == "guild" else global_recent)
+
+    async def _rec_recent(entry, scope="global", target_id=None):
+        lst = guild_recent if scope == "guild" else global_recent
+        lst[:] = [entry, *[x for x in lst if not (x["provider"] == entry["provider"] and x["id"] == entry["id"])]]
+        return list(lst)
+
+    async def _reset_overrides(_gid):
+        for k in list(guild_voice_store.keys()):
+            if k not in ("voice_favorites", "voice_recent"):
+                guild_voice_store.pop(k, None)
+
+    cm.get_voice_favorites = AsyncMock(side_effect=_get_favs)
+    cm.add_voice_favorite = AsyncMock(side_effect=_add_fav)
+    cm.remove_voice_favorite = AsyncMock(side_effect=_rem_fav)
+    cm.get_voice_recent = AsyncMock(side_effect=_get_rec)
+    cm.record_voice_recent = AsyncMock(side_effect=_rec_recent)
+    cm.reset_guild_voice_overrides = AsyncMock(side_effect=_reset_overrides)
+
+    sample_telemetry = {
+        "vad_wait_ms": 450.0,
+        "wav_ms": 4.2,
+        "stt_ms": 185.0,
+        "llm_ttft_ms": 210.0,
+        "first_clause_ms": 220.0,
+        "tts_first_ms": 160.0,
+        "total_ttfa_ms": 580.0,
+        "stt_model": "whisper-large-v3-turbo",
+        "llm_model": "primary",
+        "tts_provider": "studio",
+        "timestamp": 1766000000.0,
+    }
+    sc.voice_manager = SimpleNamespace(
+        active_sinks={gid: object()},
+        busy_guilds=set(),
+        get_presence_state=lambda _gid: "listening",
+        get_guild_mood=lambda _gid: "playful",
+        get_last_telemetry=lambda _gid: dict(sample_telemetry),
+    )
+
+    fake_llm_mod = types.ModuleType("sabbycore.llm.client")
+    fake_llm_mod._MODELS_CACHE = {
+        "ep|key": (time.monotonic() + 300, ["gpt-6.2-sol", "text-embedding-3-small", "claude-sonnet-4"]),
+    }
+    fake_llm_mod.is_chat_capable_model_id = lambda mid: "embedding" not in mid.lower()
+    sys.modules["sabbycore.llm.client"] = fake_llm_mod
+
+    adm_cookies, adm_headers = _auth_headers_and_cookies(admin_uid)
+    own_cookies, own_headers = _auth_headers_and_cookies(owner_uid)
+    reg_cookies, reg_headers = _auth_headers_and_cookies(regular_uid)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. Non-owner gets 403 on all 4 owner-only voice fields + scope="global"
+            for key, val in (
+                ("fish_audio_model", "s2.1-pro"),
+                ("fish_audio_latency", "low"),
+                ("voice_llm_model", "claude-sonnet-4"),
+                ("voice_stt_model", "whisper-large-v3"),
+            ):
+                r_403 = await client.patch(
+                    f"/voice/guilds/{gid}/settings",
+                    cookies=adm_cookies,
+                    headers=adm_headers,
+                    json={"scope": "guild", "settings": {key: val}},
+                )
+                assert r_403.status == 403
+
+            r_glob_403 = await client.patch(
+                f"/voice/guilds/{gid}/settings",
+                cookies=adm_cookies,
+                headers=adm_headers,
+                json={"scope": "global", "settings": {"voice_barge_in": True}},
+            )
+            assert r_glob_403.status == 403
+
+            # 2. 400 validation bounds & zero provider branding in errors
+            bad_owner_cases = (
+                {"voice_stt_model": "invalid-whisper"},
+                {"voice_llm_model": "bad model with spaces!!"},
+                {"voice_silence_timeout": 0.2},
+                {"voice_silence_timeout": 1.5},
+                {"voice_vad_sensitivity": -0.1},
+                {"voice_vad_sensitivity": 1.2},
+                {"voice_auto_leave_seconds": -5},
+                {"voice_auto_leave_seconds": 2500},
+                {"voice_barge_in": "yes"},
+                {"voice_thinking_sounds": 1},
+            )
+            for bad_patch in bad_owner_cases:
+                r_bad = await client.patch(
+                    f"/voice/guilds/{gid}/settings",
+                    cookies=own_cookies,
+                    headers=own_headers,
+                    json={"scope": "guild", "settings": bad_patch},
+                )
+                assert r_bad.status == 400, f"Expected 400 for {bad_patch}, got {r_bad.status}"
+                err_txt = (await r_bad.text()).lower()
+                for brand in ("fish audio", "edge-tts", "microsoft"):
+                    assert brand not in err_txt
+
+            # 3. Live presence, mood, telemetry & owner-only filtered available_llm_models (no keys/endpoints)
+            r_adm_state = await client.get("/voice/state", cookies=adm_cookies)
+            assert r_adm_state.status == 200
+            adm_json = await r_adm_state.json()
+            assert "available_llm_models" not in adm_json
+            live = adm_json["guilds"][0]["live"]
+            assert live["presence"] == "listening"
+            assert live["mood"] == "playful"
+            assert live["telemetry"]["total_ttfa_ms"] == 580.0
+
+            r_own_state = await client.get("/voice/state", cookies=own_cookies)
+            assert r_own_state.status == 200
+            own_text = await r_own_state.text()
+            assert "SECRET_STUDIO_KEY_DO_NOT_LEAK" not in own_text
+            assert "example-llm.test" not in own_text
+            own_json = await r_own_state.json()
+            assert "gpt-6.2-sol" in own_json["available_llm_models"]
+            assert "claude-sonnet-4" in own_json["available_llm_models"]
+            assert "text-embedding-3-small" not in own_json["available_llm_models"]
+
+            # 4. Updating voice records recent & owner can update owner-only fields
+            r_upd = await client.patch(
+                f"/voice/guilds/{gid}/settings",
+                cookies=own_cookies,
+                headers=own_headers,
+                json={
+                    "scope": "guild",
+                    "settings": {
+                        "fish_audio_voice_id": "newvoice1234",
+                        "fish_audio_voice_title": "New Anime Voice",
+                        "fish_audio_latency": "low",
+                        "voice_stt_model": "whisper-large-v3",
+                        "voice_llm_model": "claude-sonnet-4",
+                        "voice_silence_timeout": 0.6,
+                        "voice_vad_sensitivity": 0.75,
+                        "voice_auto_leave_seconds": 300,
+                        "voice_barge_in": True,
+                    },
+                },
+            )
+            assert r_upd.status == 200
+            upd_json = await r_upd.json()
+            vs = upd_json["guilds"][0]["voice_settings"]
+            assert vs["fish_audio_latency"] == "low"
+            assert vs["voice_stt_model"] == "whisper-large-v3"
+            assert vs["voice_llm_model"] == "claude-sonnet-4"
+            assert vs["voice_barge_in"] is True
+            assert [r["id"] for r in vs["voice_recent"]] == ["newvoice1234"]
+
+            # 5. POST /voice/favorites CSRF/session/permission + add/remove
+            assert (await client.post("/voice/favorites", json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 401
+            _, no_csrf = _auth_headers_and_cookies(admin_uid, csrf=None)
+            assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=no_csrf, json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
+            assert (await client.post("/voice/favorites", cookies=reg_cookies, headers=reg_headers, json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
+            assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=adm_headers, json={"scope": "global", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
+
+            r_fav_add = await client.post(
+                "/voice/favorites",
+                cookies=adm_cookies,
+                headers=adm_headers,
+                json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav Voice"}},
+            )
+            assert r_fav_add.status == 200
+            fav_json = await r_fav_add.json()
+            assert [f["id"] for f in fav_json["guilds"][0]["voice_settings"]["voice_favorites"]] == ["favvoice1234"]
+
+            # 6. reset_overrides resets settings while preserving favorites & recent
+            r_reset = await client.patch(
+                f"/voice/guilds/{gid}/settings",
+                cookies=adm_cookies,
+                headers=adm_headers,
+                json={"scope": "guild", "reset_overrides": True},
+            )
+            assert r_reset.status == 200
+            reset_json = await r_reset.json()
+            reset_vs = reset_json["guilds"][0]["voice_settings"]
+            assert reset_vs["voice_barge_in"] is False
+            assert [f["id"] for f in reset_vs["voice_favorites"]] == ["favvoice1234"]
+            assert [r["id"] for r in reset_vs["voice_recent"]] == ["newvoice1234"]
+
+            r_fav_rem = await client.post(
+                "/voice/favorites",
+                cookies=adm_cookies,
+                headers=adm_headers,
+                json={"scope": "guild", "guild_id": str(gid), "action": "remove", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav Voice"}},
+            )
+            assert r_fav_rem.status == 200
+            assert (await r_fav_rem.json())["guilds"][0]["voice_settings"]["voice_favorites"] == []
+
+            # 7. POST /voice/favorites strips '<' and '>' from title
+            r_fav_xss = await client.post(
+                "/voice/favorites",
+                cookies=adm_cookies,
+                headers=adm_headers,
+                json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favxss1234", "title": "<script>alert(1)</script>Calm"}},
+            )
+            assert r_fav_xss.status == 200
+            xss_favs = (await r_fav_xss.json())["guilds"][0]["voice_settings"]["voice_favorites"]
+            assert xss_favs[0]["id"] == "favxss1234"
+            assert "<" not in xss_favs[0]["title"]
+            assert ">" not in xss_favs[0]["title"]
+            assert "script" in xss_favs[0]["title"]
+
+            # 8. POST /voice/preview returns 400 on NaN temperature, speed, or volume
+            for field in ("fish_audio_temperature", "fish_audio_speed", "fish_audio_volume"):
+                r_nan = await client.post(
+                    "/voice/preview",
+                    cookies=own_cookies,
+                    headers=own_headers,
+                    json={"provider": "fish_audio", "fish_audio_voice_id": "favxss1234", field: "NaN"},
+                )
+                assert r_nan.status == 400, f"Expected 400 for NaN {field}, got {r_nan.status}"
+    finally:
+        sys.modules.pop("sabbycore.llm.client", None)

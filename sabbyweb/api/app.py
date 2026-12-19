@@ -69,6 +69,7 @@ from .voice_panel import (
     run_voice_channel_action,
     search_fish_audio_models,
     synthesize_voice_preview,
+    update_voice_favorite,
     user_has_any_voice_access,
 )
 
@@ -1088,6 +1089,35 @@ def build_app(cog: Any) -> web.Application:
             log.error("[SabbyWeb] Voice settings patch failed: %s", exc, exc_info=True)
             return web.json_response({"error": f"Failed updating voice settings: {exc}"}, status=500)
 
+    async def handle_voice_favorites(request: web.Request) -> web.Response:
+        sess = _require_session(request)
+        _require_csrf_and_origin(request, sess)
+        _enforce_rate_limit(request, f"voice_fav:{sess['uid']}", capacity=25.0, refill_per_sec=0.5)
+        body = await _read_json_body(request)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object."}, status=400)
+        scope = str(body.get("scope") or "guild").strip().lower()
+        raw_gid = body.get("guild_id")
+        guild_id = 0
+        if raw_gid is not None and str(raw_gid).strip() != "":
+            try:
+                guild_id = int(str(raw_gid).strip())
+            except ValueError:
+                return web.json_response({"error": "Invalid guild ID."}, status=400)
+        elif scope == "guild":
+            return web.json_response({"error": "Invalid guild ID."}, status=400)
+        is_owner = await _is_bot_owner(cog.bot, sess["uid"])
+        try:
+            updated = await update_voice_favorite(cog.bot, sess["uid"], guild_id, body, is_owner=is_owner)
+            return web.json_response(updated)
+        except VoiceForbiddenError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except VoiceValidationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            log.error("[SabbyWeb] Voice favorites update failed: %s", exc, exc_info=True)
+            return web.json_response({"error": "Failed updating voice favorites."}, status=500)
+
     async def handle_voice_action(request: web.Request) -> web.Response:
         sess = _require_session(request)
         _require_csrf_and_origin(request, sess)
@@ -1372,6 +1402,7 @@ def build_app(cog: Any) -> web.Application:
     app.router.add_post("/guilds/{guild_id}/embeds/send", handle_post_guild_embed_send)
     app.router.add_get("/voice/state", handle_voice_state)
     app.router.add_patch("/voice/guilds/{guild_id}/settings", handle_voice_patch_settings)
+    app.router.add_post("/voice/favorites", handle_voice_favorites)
     app.router.add_post("/voice/guilds/{guild_id}/action", handle_voice_action)
     app.router.add_get("/voice/database", handle_voice_fish_search)
     app.router.add_get("/voice/standard", handle_voice_edge_voices)
