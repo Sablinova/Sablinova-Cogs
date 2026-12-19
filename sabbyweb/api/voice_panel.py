@@ -598,11 +598,9 @@ async def search_fish_audio_models(
         samples = it.get("samples") if isinstance(it.get("samples"), list) else []
         first_sample = samples[0] if samples and isinstance(samples[0], dict) else {}
         sample_url = _safe_sample_url(first_sample.get("audio"))
-        author_obj = it.get("author") if isinstance(it.get("author"), dict) else {}
         items_out.append({
             "id": mid,
             "title": str(it.get("title") or "Untitled Voice").strip()[:120],
-            "author": str(author_obj.get("nickname") or "Community").strip()[:64],
             "languages": [str(l) for l in (it.get("languages") or [])[:5]],
             "tags": [str(t) for t in (it.get("tags") or [])[:6]],
             "likes": int(it.get("like_count") or 0),
