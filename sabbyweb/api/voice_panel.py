@@ -1037,15 +1037,16 @@ async def update_voice_favorite(
     *,
     is_owner: bool,
 ) -> Dict[str, Any]:
-    """Adds or removes a favorite voice for guild (authorized users) or global scope (owner-only)."""
+    """Adds or removes a starred voice for guild or global scope (owner-only)."""
     if not isinstance(body, dict):
         raise VoiceValidationError("Request body must be a JSON object.")
+
+    if not is_owner:
+        raise VoiceForbiddenError("Only bot owners can star voices for servers.")
 
     scope = str(body.get("scope") or "guild").strip().lower()
     if scope not in ("guild", "global"):
         raise VoiceValidationError("Scope must be 'guild' or 'global'.")
-    if scope == "global" and not is_owner:
-        raise VoiceForbiddenError("Global voice favorites are restricted to bot owners.")
 
     sc = _get_sabbycore(bot)
     cm = getattr(sc, "config_manager", None) if sc is not None else None
