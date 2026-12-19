@@ -422,7 +422,7 @@ def _serialize_voice_values(
         "voice_tts_provider": str(raw.get("voice_tts_provider") or "fish_audio").lower(),
         "fish_audio_voice_id": str(raw.get("fish_audio_voice_id") or "").strip(),
         "fish_audio_voice_title": str(raw.get("fish_audio_voice_title") or "").strip(),
-        "fish_audio_model": str(raw.get("fish_audio_model") or "s2.1-pro-free").strip(),
+        "fish_audio_model": str(raw.get("fish_audio_model") or "s3-pro-free").strip(),
         "fish_audio_temperature": float(raw.get("fish_audio_temperature") if raw.get("fish_audio_temperature") is not None else 0.7),
         "fish_audio_speed": float(raw.get("fish_audio_speed") if raw.get("fish_audio_speed") is not None else 1.0),
         "fish_audio_volume": float(raw.get("fish_audio_volume") if raw.get("fish_audio_volume") is not None else 0.0),
@@ -1374,14 +1374,14 @@ async def synthesize_voice_preview(bot: Any, body: Any, *, is_owner: bool = Fals
             if voice_id and not VOICE_ID_RE.match(voice_id):
                 raise VoiceValidationError("Invalid voice reference ID.")
             if is_owner:
-                model = str(body.get("fish_audio_model") or "s2.1-pro-free").strip()
+                model = str(body.get("fish_audio_model") or "s3-pro-free").strip()
                 if not MODEL_NAME_RE.match(model):
                     raise VoiceValidationError("Invalid voice model.")
                 latency = str(body.get("fish_audio_latency") or "balanced").strip().lower()
                 if latency not in ALLOWED_LATENCIES:
                     latency = "balanced"
             else:
-                model = "s2.1-pro-free"
+                model = "s3-pro-free"
                 latency = "balanced"
                 try:
                     global_raw = await sc.config_manager.config.all()
