@@ -18,6 +18,7 @@ import inspect
 import logging
 import math
 import os
+import json
 import re
 import sys
 import time
@@ -445,6 +446,42 @@ def _serialize_voice_values(
     }
 
 
+_USER_FAVS_PATH = os.path.join(os.path.dirname(__file__), "user_voice_favorites.json")
+_user_favs_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None
+
+
+def _load_user_favs() -> Dict[str, List[Dict[str, Any]]]:
+    global _user_favs_cache
+    if _user_favs_cache is not None:
+        return _user_favs_cache
+    try:
+        with open(_USER_FAVS_PATH, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        _user_favs_cache = raw if isinstance(raw, dict) else {}
+    except Exception:
+        _user_favs_cache = {}
+    return _user_favs_cache
+
+
+def _save_user_favs(store: Dict[str, List[Dict[str, Any]]]) -> None:
+    try:
+        tmp = _USER_FAVS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, indent=2)
+        os.replace(tmp, _USER_FAVS_PATH)
+    except Exception as exc:
+        log.warning("[SabbyWeb] Could not persist user voice favorites: %s", exc)
+
+
+def _get_user_favs(uid: int) -> List[Dict[str, Any]]:
+    store = _load_user_favs()
+    return _sanitize_voice_list(store.get(str(uid)), ts_key="added_at", limit=24)
+
+
+def _is_guild_owner(guild: Any, uid: int) -> bool:
+    return guild is not None and int(getattr(guild, "owner_id", 0) or 0) == uid
+
+
 _OVERRIDE_KEYS = (
     "voice_tts_provider",
     "fish_audio_voice_id",
@@ -639,6 +676,7 @@ async def build_voice_overview(bot: Any, uid: int, *, is_owner: bool) -> Dict[st
             "icon_url": _guild_icon_url(g),
             "access_role": acc["role"],
             "can_edit_global": acc["can_edit_global"],
+            "can_star_guild": bool(is_owner or _is_guild_owner(g, uid)),
             "live": live,
             "voice_settings": _serialize_voice_values(
                 eff_raw,
@@ -664,6 +702,7 @@ async def build_voice_overview(bot: Any, uid: int, *, is_owner: bool) -> Dict[st
         "is_owner": is_owner,
         "fish_configured": fish_configured,
         "guilds": guilds_out,
+        "user_favorites": _get_user_favs(uid),
         "unauthorized_in_call": unauth_same_vc,
     }
     if is_owner and loaded:
@@ -1037,29 +1076,31 @@ async def update_voice_favorite(
     *,
     is_owner: bool,
 ) -> Dict[str, Any]:
-    """Adds or removes a starred voice for guild or global scope (owner-only)."""
+    """Adds or removes a starred voice: user (personal), guild (bot/server owner), or global (bot owner)."""
     if not isinstance(body, dict):
         raise VoiceValidationError("Request body must be a JSON object.")
 
-    if not is_owner:
-        raise VoiceForbiddenError("Only bot owners can star voices for servers.")
+    scope = str(body.get("scope") or "user").strip().lower()
+    if scope not in ("user", "guild", "global"):
+        raise VoiceValidationError("Scope must be 'user', 'guild', or 'global'.")
 
-    scope = str(body.get("scope") or "guild").strip().lower()
-    if scope not in ("guild", "global"):
-        raise VoiceValidationError("Scope must be 'guild' or 'global'.")
+    if scope == "global" and not is_owner:
+        raise VoiceForbiddenError("Only bot owners can star voices for all servers.")
 
     sc = _get_sabbycore(bot)
     cm = getattr(sc, "config_manager", None) if sc is not None else None
-    if sc is None or cm is None:
+    if scope in ("guild", "global") and (sc is None or cm is None):
         raise VoiceValidationError("SabbyCore cog is not currently loaded.")
 
     if scope == "guild":
         guild = bot.get_guild(guild_id) if hasattr(bot, "get_guild") else None
         if guild is None:
             raise VoiceValidationError("Server not found.")
-        acc = await evaluate_voice_access(bot, uid, guild, is_owner=is_owner)
-        if not acc["allowed"]:
-            raise VoiceForbiddenError("Only admins, whitelisted users, or bot owners can manage server voice favorites.")
+        if not is_owner and not _is_guild_owner(guild, uid):
+            raise VoiceForbiddenError("Only the server owner or bot owner can star voices for this server.")
+    elif scope == "user":
+        if not await user_has_any_voice_access(bot, uid, is_owner=is_owner):
+            raise VoiceForbiddenError("Voice Panel access required to star voices.")
 
     action = str(body.get("action") or "").strip().lower()
     if action not in ("add", "remove"):
@@ -1082,33 +1123,47 @@ async def update_voice_favorite(
             raise VoiceValidationError("Invalid voice identifier.")
 
     title = _sanitize_voice_title(voice.get("title"), vid)
-    target_id = guild_id if scope == "guild" else None
 
-    if action == "add":
-        entry = {
-            "provider": provider,
-            "id": vid,
-            "title": title,
-            "added_at": int(time.time()),
-        }
-        if hasattr(cm, "add_voice_favorite"):
-            await _maybe_await(cm.add_voice_favorite(entry, scope=scope, target_id=target_id))
-        else:
-            grp = cm.config.guild_from_id(guild_id) if scope == "guild" else cm.config
-            raw = await grp.all()
-            current = _sanitize_voice_list(raw.get("voice_favorites"), ts_key="added_at", limit=24)
-            current = [item for item in current if not (item["provider"] == provider and item["id"] == vid)]
-            current.insert(0, entry)
-            await grp.set_raw("voice_favorites", value=current[:24])
+    if scope == "user":
+        store = _load_user_favs()
+        current = _sanitize_voice_list(store.get(str(uid)), ts_key="added_at", limit=24)
+        current = [item for item in current if not (item["provider"] == provider and item["id"] == vid)]
+        if action == "add":
+            current.insert(0, {
+                "provider": provider,
+                "id": vid,
+                "title": title,
+                "added_at": int(time.time()),
+            })
+        store[str(uid)] = current[:24]
+        _save_user_favs(store)
     else:
-        if hasattr(cm, "remove_voice_favorite"):
-            await _maybe_await(cm.remove_voice_favorite(provider, vid, scope=scope, target_id=target_id))
+        target_id = guild_id if scope == "guild" else None
+        if action == "add":
+            entry = {
+                "provider": provider,
+                "id": vid,
+                "title": title,
+                "added_at": int(time.time()),
+            }
+            if hasattr(cm, "add_voice_favorite"):
+                await _maybe_await(cm.add_voice_favorite(entry, scope=scope, target_id=target_id))
+            else:
+                grp = cm.config.guild_from_id(guild_id) if scope == "guild" else cm.config
+                raw = await grp.all()
+                current = _sanitize_voice_list(raw.get("voice_favorites"), ts_key="added_at", limit=24)
+                current = [item for item in current if not (item["provider"] == provider and item["id"] == vid)]
+                current.insert(0, entry)
+                await grp.set_raw("voice_favorites", value=current[:24])
         else:
-            grp = cm.config.guild_from_id(guild_id) if scope == "guild" else cm.config
-            raw = await grp.all()
-            current = _sanitize_voice_list(raw.get("voice_favorites"), ts_key="added_at", limit=24)
-            current = [item for item in current if not (item["provider"] == provider and item["id"] == vid)]
-            await grp.set_raw("voice_favorites", value=current)
+            if hasattr(cm, "remove_voice_favorite"):
+                await _maybe_await(cm.remove_voice_favorite(provider, vid, scope=scope, target_id=target_id))
+            else:
+                grp = cm.config.guild_from_id(guild_id) if scope == "guild" else cm.config
+                raw = await grp.all()
+                current = _sanitize_voice_list(raw.get("voice_favorites"), ts_key="added_at", limit=24)
+                current = [item for item in current if not (item["provider"] == provider and item["id"] == vid)]
+                await grp.set_raw("voice_favorites", value=current)
 
     log.info(
         "[SabbyWeb AUDIT] uid=%s voice favorite action=%s scope=%s guild=%s provider=%s id=%s",
