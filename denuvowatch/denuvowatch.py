@@ -2885,3 +2885,160 @@ class DenuvoWatch(commands.Cog):
             await ctx.send(f"🗑️ Removed local depot key for `{depot_id}`.")
         else:
             await ctx.send(f"ℹ️ No local depot key stored for `{depot_id}`.")
+
+    # ── live self-test (owner only) ───────────────────────────────────────
+    @commands.command(name="dtest", aliases=["dwtest"])
+    @owner_only()
+    async def dtest(self, ctx: commands.Context, appid: int = 730):
+        """Run a live, non-destructive self-test of DenuvoWatch and its sidecar."""
+        import time
+
+        async with ctx.typing():
+            checks: list[tuple[str, bool, str]] = []
+
+            # 1. Sidecar /health
+            t0 = time.monotonic()
+            health = await self.steam.health()
+            ms = int((time.monotonic() - t0) * 1000)
+            up = bool(health.get("ok"))
+            connected = bool(health.get("connected"))
+            if up and connected:
+                checks.append(("Sidecar /health", True, f"connected ({ms} ms)"))
+            elif up:
+                checks.append(("Sidecar /health", False, f"up, Steam not connected ({ms} ms)"))
+            else:
+                err = str(health.get("error") or self.steam.last_error or "unreachable")[:80]
+                checks.append(("Sidecar /health", False, err))
+
+            # 2. Manifest provider & depot key sources
+            provider_ok = bool(health.get("provider"))
+            checks.append(
+                ("Manifest provider", provider_ok, "configured" if provider_ok else "not set")
+            )
+            sources = list(health.get("key_sources") or [])
+            checks.append(
+                (
+                    "Depot key sources",
+                    bool(sources),
+                    ", ".join(str(s) for s in sources) if sources else "none",
+                )
+            )
+
+            # 3. Live PICS /appinfo
+            depots_sample: list[str] = []
+            if up and connected:
+                t0 = time.monotonic()
+                try:
+                    info = await self.steam.app_info(int(appid))
+                    ms = int((time.monotonic() - t0) * 1000)
+                    build_id, _ = build_of(info)
+                    raw_depots = depots_of(info)
+                    depots_sample = [k for k in raw_depots.keys() if str(k).isdigit()][:10]
+                    if build_id:
+                        checks.append(
+                            (
+                                f"PICS /appinfo ({appid})",
+                                True,
+                                f"build `{build_id}`, {len(depots_sample)}+ depots ({ms} ms)",
+                            )
+                        )
+                    else:
+                        checks.append(
+                            (f"PICS /appinfo ({appid})", False, f"no public buildid ({ms} ms)")
+                        )
+                except Exception as exc:
+                    checks.append(
+                        (f"PICS /appinfo ({appid})", False, f"{type(exc).__name__}: {str(exc)[:60]}")
+                    )
+            else:
+                checks.append((f"PICS /appinfo ({appid})", False, "skipped (sidecar not connected)"))
+
+            # 4. Depot keys endpoint
+            if up and connected and depots_sample:
+                t0 = time.monotonic()
+                try:
+                    kstatus = await self.steam.keys_status(depots_sample)
+                    ms = int((time.monotonic() - t0) * 1000)
+                    unlocked = sum(1 for v in kstatus.values() if v)
+                    checks.append(
+                        (
+                            "Keys /keys",
+                            True,
+                            f"{unlocked}/{len(kstatus)} unlocked in sample ({ms} ms)",
+                        )
+                    )
+                except Exception as exc:
+                    checks.append(
+                        ("Keys /keys", False, f"{type(exc).__name__}: {str(exc)[:60]}")
+                    )
+            else:
+                checks.append(("Keys /keys", False, "skipped (no depot sample)"))
+
+            # 5. SabbyCore key fetch bridge
+            checks.append(
+                (
+                    "SabbyCore key fetch",
+                    bool(self._sabby_keys.available),
+                    "available" if self._sabby_keys.available else "not loaded",
+                )
+            )
+
+            # 6. Background tasks (non-destructive; does not drain /changes)
+            loops_state = []
+            loops_ok = True
+            for label, attr in (
+                ("pics", "pics_changes_loop"),
+                ("games", "check_games_loop"),
+                ("releases", "release_clock_loop"),
+            ):
+                task = getattr(self, attr, None)
+                running = bool(task and task.is_running())
+                if not running:
+                    loops_ok = False
+                loops_state.append(f"{label}:{'on' if running else 'off'}")
+            checks.append(("Background loops", loops_ok, ", ".join(loops_state)))
+
+            # 7. Watchlist & guild notify channel
+            try:
+                games = await self._load_games()
+                g_count = len(games or {})
+                ch_info = "DM context"
+                if ctx.guild:
+                    ch_id = await self.config.guild(ctx.guild).notify_channel_id()
+                    ch_info = f"<#{ch_id}>" if ch_id else "not set"
+                checks.append(("Config / watchlist", True, f"{g_count} games, channel: {ch_info}"))
+            except Exception as exc:
+                checks.append(
+                    ("Config / watchlist", False, f"{type(exc).__name__}: {str(exc)[:60]}")
+                )
+
+            # 8. Changelist storage dir check
+            try:
+                cl_dir = self.changelists_dir if hasattr(self, "changelists_dir") else None
+                if cl_dir is None:
+                    from redbot.core.data_manager import cog_data_path
+                    cl_dir = cog_data_path(self) / "changelists"
+                cl_dir.mkdir(parents=True, exist_ok=True)
+                saved = len(list(cl_dir.glob("*.json.gz")))
+                checks.append(("Changelist storage", True, f"writable ({saved} saved)"))
+            except Exception as exc:
+                checks.append(
+                    ("Changelist storage", False, f"{type(exc).__name__}: {str(exc)[:60]}")
+                )
+
+            passed = sum(1 for _, ok, _ in checks if ok)
+            total = len(checks)
+            all_ok = passed == total
+            lines = [
+                f"{'✅' if ok else '❌'} **{name}:** {detail}"
+                for name, ok, detail in checks
+            ]
+            embed = discord.Embed(
+                title="🧪 DenuvoWatch Self-Test",
+                description="\n".join(lines),
+                color=discord.Color.green() if all_ok else discord.Color.orange(),
+            )
+            embed.set_footer(
+                text=f"{passed}/{total} checks passed • non-destructive (does not drain /changes)"
+            )
+            await ctx.send(embed=embed)
