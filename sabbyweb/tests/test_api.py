@@ -1262,7 +1262,25 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
         )
         assert r_wl_global.status == 403
 
-        # 3. Owner sees global_settings and can update global scope + live VC actions + preview
+        # Whitelisted user CANNOT change voice model or latency mode (owner-only)
+        assert (
+            await client.patch(
+                f"/voice/guilds/{gid}/settings",
+                cookies=wl_cookies,
+                headers=wl_headers,
+                json={"scope": "guild", "settings": {"fish_audio_model": "s2.1-pro"}},
+            )
+        ).status == 403
+        assert (
+            await client.patch(
+                f"/voice/guilds/{gid}/settings",
+                cookies=wl_cookies,
+                headers=wl_headers,
+                json={"scope": "guild", "settings": {"fish_audio_latency": "low"}},
+            )
+        ).status == 403
+
+        # 3. Owner sees global_settings and can update global scope, model, latency, live VC actions + preview
         r_own = await client.get("/voice/state", cookies=own_cookies)
         assert r_own.status == 200
         own_json = await r_own.json()
@@ -1272,10 +1290,11 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
             f"/voice/guilds/{gid}/settings",
             cookies=own_cookies,
             headers=own_headers,
-            json={"scope": "global", "settings": {"fish_audio_voice_id": "newglobal9999"}},
+            json={"scope": "global", "settings": {"fish_audio_voice_id": "newglobal9999", "fish_audio_model": "s2.1-pro-free", "fish_audio_latency": "balanced"}},
         )
         assert r_own_g.status == 200
         assert global_voice["fish_audio_voice_id"] == "newglobal9999"
+        assert global_voice["fish_audio_latency"] == "balanced"
 
         # Preview returns audio/mpeg and removes temp file
         with patch("sabbyweb.api.voice_panel._find_tts_module", return_value=fake_tts):
@@ -1310,8 +1329,25 @@ async def test_voice_panel_access_scope_search_and_preview(tmp_path):
         assert r_bad.status == 400
         assert "fish audio" not in (await r_bad.text()).lower()
 
-        # Live voice database search sanitizes untrusted sample URLs
+        # Live voice database search sanitizes untrusted sample URLs and forwards gender as tag
         from sabbyweb.api import voice_panel as vp
         assert vp._safe_sample_url("https://platform.r2.fish.audio/task/abc.mp3") is not None
         assert vp._safe_sample_url("https://evil.example/payload.mp3") is None
         assert vp._safe_sample_url("http://platform.r2.fish.audio/insecure.mp3") is None
+
+        captured_params = {}
+        class _FakeResp:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def json(self): return {"items": [], "total": 0, "has_more": False}
+        class _FakeSess:
+            def get(self, url, params=None, headers=None):
+                captured_params.update(params or {})
+                return _FakeResp()
+        vp._fish_search_cache.clear()
+        await vp.search_fish_audio_models(bot, query="hero", language="en", gender="female", session=_FakeSess())
+        assert captured_params.get("tag") == "female"
+        captured_params.clear()
+        await vp.search_fish_audio_models(bot, query="hero", language="en", gender="invalid", session=_FakeSess())
+        assert "tag" not in captured_params

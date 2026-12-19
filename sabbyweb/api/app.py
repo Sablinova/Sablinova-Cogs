@@ -1126,6 +1126,7 @@ def build_app(cog: Any) -> web.Application:
                 cog.bot,
                 query=request.query.get("q", ""),
                 language=request.query.get("language", ""),
+                gender=request.query.get("gender", ""),
                 sort_by=request.query.get("sort_by", "score"),
                 page=page,
                 page_size=page_size,
@@ -1163,7 +1164,7 @@ def build_app(cog: Any) -> web.Application:
         _enforce_rate_limit(request, f"voice_preview:{sess['uid']}", capacity=8.0, refill_per_sec=0.15)
         body = await _read_json_body(request)
         try:
-            audio_bytes = await synthesize_voice_preview(cog.bot, body)
+            audio_bytes = await synthesize_voice_preview(cog.bot, body, is_owner=is_owner)
             return web.Response(
                 body=audio_bytes,
                 content_type="audio/mpeg",

@@ -35,6 +35,7 @@ MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{2,64}$")
 EDGE_VOICE_RE = re.compile(r"^[a-zA-Z0-9-]{4,64}$")
 LANG_CODE_RE = re.compile(r"^[a-z]{2}(?:-[A-Za-z]{2})?$")
 ALLOWED_SORTS = {"score", "task_count", "created_at"}
+ALLOWED_GENDERS = {"male", "female"}
 ALLOWED_PROVIDERS = {"fish_audio", "edge_tts"}
 ALLOWED_LATENCIES = {"normal", "balanced", "low"}
 ALLOWED_SAMPLE_HOSTS = {"platform.r2.fish.audio", "cdn.fish.audio", "r2.fish.audio"}
@@ -437,6 +438,8 @@ async def patch_voice_settings(
         updated_keys.append("fish_audio_voice_title")
 
     if "fish_audio_model" in settings_patch:
+        if not is_owner:
+            raise VoiceForbiddenError("Voice model is restricted to bot owners.")
         mod_name = str(settings_patch["fish_audio_model"] or "").strip()
         if not MODEL_NAME_RE.match(mod_name):
             raise VoiceValidationError("Invalid voice model name.")
@@ -480,6 +483,8 @@ async def patch_voice_settings(
         updated_keys.append("fish_audio_volume")
 
     if "fish_audio_latency" in settings_patch:
+        if not is_owner:
+            raise VoiceForbiddenError("Latency mode is restricted to bot owners.")
         lat = str(settings_patch["fish_audio_latency"] or "").strip().lower()
         if lat not in ALLOWED_LATENCIES:
             raise VoiceValidationError("Invalid latency (use 'normal', 'balanced', or 'low').")
@@ -517,6 +522,7 @@ async def search_fish_audio_models(
     *,
     query: str = "",
     language: str = "",
+    gender: str = "",
     sort_by: str = "score",
     page: int = 1,
     page_size: int = 12,
@@ -529,6 +535,9 @@ async def search_fish_audio_models(
     clean_lang = str(language or "").strip().lower()
     if clean_lang and not LANG_CODE_RE.match(clean_lang):
         clean_lang = ""
+    clean_gender = str(gender or "").strip().lower()
+    if clean_gender not in ALLOWED_GENDERS:
+        clean_gender = ""
     clean_sort = str(sort_by or "score").strip().lower()
     if clean_sort not in ALLOWED_SORTS:
         clean_sort = "score"
@@ -536,7 +545,7 @@ async def search_fish_audio_models(
     clean_size = max(1, min(20, int(page_size or 12)))
     use_self = bool(self_only and is_owner)
 
-    cache_key = (clean_q.lower(), clean_lang, clean_sort, clean_page, clean_size, use_self)
+    cache_key = (clean_q.lower(), clean_lang, clean_gender, clean_sort, clean_page, clean_size, use_self)
     now = time.monotonic()
     cached = _fish_search_cache.get(cache_key)
     if cached and cached[0] > now:
@@ -559,6 +568,8 @@ async def search_fish_audio_models(
         params["title"] = clean_q
     if clean_lang:
         params["language"] = clean_lang
+    if clean_gender:
+        params["tag"] = clean_gender
     if use_self:
         params["self"] = "true"
 
@@ -672,7 +683,7 @@ async def list_edge_tts_voices(
     }
 
 
-async def synthesize_voice_preview(bot: Any, body: Any) -> bytes:
+async def synthesize_voice_preview(bot: Any, body: Any, *, is_owner: bool = False) -> bytes:
     """Synthesizes a short MP3 audio preview in memory without exposing upstream API keys."""
     if not isinstance(body, dict):
         raise VoiceValidationError("Request body must be a JSON object.")
@@ -704,15 +715,29 @@ async def synthesize_voice_preview(bot: Any, body: Any) -> bytes:
             voice_id = str(body.get("fish_audio_voice_id") or "").strip()
             if voice_id and not VOICE_ID_RE.match(voice_id):
                 raise VoiceValidationError("Invalid voice reference ID.")
-            model = str(body.get("fish_audio_model") or "s2.1-pro-free").strip()
-            if not MODEL_NAME_RE.match(model):
-                raise VoiceValidationError("Invalid voice model.")
+            if is_owner:
+                model = str(body.get("fish_audio_model") or "s2.1-pro-free").strip()
+                if not MODEL_NAME_RE.match(model):
+                    raise VoiceValidationError("Invalid voice model.")
+                latency = str(body.get("fish_audio_latency") or "normal").strip().lower()
+                if latency not in ALLOWED_LATENCIES:
+                    latency = "normal"
+            else:
+                model = "s2.1-pro-free"
+                latency = "normal"
+                try:
+                    global_raw = await sc.config_manager.config.all()
+                    cfg_model = str(global_raw.get("fish_audio_model") or "").strip()
+                    cfg_lat = str(global_raw.get("fish_audio_latency") or "").strip().lower()
+                    if cfg_model and MODEL_NAME_RE.match(cfg_model):
+                        model = cfg_model
+                    if cfg_lat in ALLOWED_LATENCIES:
+                        latency = cfg_lat
+                except Exception:
+                    pass
             temperature = max(0.1, min(1.0, float(body.get("fish_audio_temperature", 0.7) or 0.7)))
             speed = max(0.5, min(2.0, float(body.get("fish_audio_speed", 1.0) or 1.0)))
             volume = max(-20.0, min(20.0, float(body.get("fish_audio_volume", 0.0) or 0.0)))
-            latency = str(body.get("fish_audio_latency") or "normal").strip().lower()
-            if latency not in ALLOWED_LATENCIES:
-                latency = "normal"
 
             out_path = await tts_mod.synthesize_fish_audio(
                 text=text,
@@ -740,6 +765,7 @@ async def synthesize_voice_preview(bot: Any, body: Any) -> bytes:
     except (VoiceValidationError, VoiceForbiddenError):
         raise
     except Exception as exc:
+        log.warning("[SabbyWeb] Voice preview synthesis error (provider=%s): %s", provider, exc)
         raise VoiceValidationError(f"Preview synthesis failed: {exc}") from exc
     finally:
         if out_path and os.path.exists(out_path):
