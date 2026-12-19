@@ -1622,11 +1622,13 @@ async def test_voice_panel_m5_owner_gating_validation_telemetry_and_favorites(tm
             assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=no_csrf, json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
             assert (await client.post("/voice/favorites", cookies=reg_cookies, headers=reg_headers, json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
             assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=adm_headers, json={"scope": "global", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
+            assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=adm_headers, json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav"}})).status == 403
+            assert (await client.post("/voice/favorites", cookies=adm_cookies, headers=adm_headers, json={"scope": "user", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "myfav1234", "title": "Personal"}})).status == 200
 
             r_fav_add = await client.post(
                 "/voice/favorites",
-                cookies=adm_cookies,
-                headers=adm_headers,
+                cookies=own_cookies,
+                headers=own_headers,
                 json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav Voice"}},
             )
             assert r_fav_add.status == 200
@@ -1649,8 +1651,8 @@ async def test_voice_panel_m5_owner_gating_validation_telemetry_and_favorites(tm
 
             r_fav_rem = await client.post(
                 "/voice/favorites",
-                cookies=adm_cookies,
-                headers=adm_headers,
+                cookies=own_cookies,
+                headers=own_headers,
                 json={"scope": "guild", "guild_id": str(gid), "action": "remove", "voice": {"provider": "fish_audio", "id": "favvoice1234", "title": "Fav Voice"}},
             )
             assert r_fav_rem.status == 200
@@ -1659,8 +1661,8 @@ async def test_voice_panel_m5_owner_gating_validation_telemetry_and_favorites(tm
             # 7. POST /voice/favorites strips '<' and '>' from title
             r_fav_xss = await client.post(
                 "/voice/favorites",
-                cookies=adm_cookies,
-                headers=adm_headers,
+                cookies=own_cookies,
+                headers=own_headers,
                 json={"scope": "guild", "guild_id": str(gid), "action": "add", "voice": {"provider": "fish_audio", "id": "favxss1234", "title": "<script>alert(1)</script>Calm"}},
             )
             assert r_fav_xss.status == 200
