@@ -29,19 +29,19 @@ MAX_ATTACHMENT_BYTES = 1_500_000
 
 # ─── formatting ────────────────────────────────────────────────────────────
 def format_size(size_bytes: int) -> str:
-    """Binary units, labelled the way SteamDB labels them (KiB / MiB / GiB)."""
+    """Binary units, labelled the way SteamDB labels them (KB / MB / GB)."""
     n = abs(size_bytes)
     if n >= 1_073_741_824:
-        return f"{size_bytes / 1_073_741_824:.2f} GiB"
+        return f"{size_bytes / 1_073_741_824:.2f} GB"
     if n >= 1_048_576:
-        return f"{size_bytes / 1_048_576:.2f} MiB"
+        return f"{size_bytes / 1_048_576:.2f} MB"
     if n >= 1_024:
-        return f"{size_bytes / 1_024:.2f} KiB"
+        return f"{size_bytes / 1_024:.2f} KB"
     return f"{size_bytes} B"
 
 
 def format_delta(size_bytes: int) -> str:
-    """Signed size change, e.g. `+3.00 KiB` or `-284 B`. Empty when unchanged."""
+    """Signed size change, e.g. `+3.00 KB` or `-284 B`. Empty when unchanged."""
     if not size_bytes:
         return ""
     return ("+" if size_bytes > 0 else "-") + format_size(abs(size_bytes))
@@ -121,7 +121,7 @@ def changed_files_blocks(diffs: list[dict], max_blocks: int = 2) -> tuple[list[s
     current = ""
     used = 0
     for line in lines:
-        if len(current) + len(line) + 1 > 1000:
+        if len(current) + len(line) + 1 > 960:
             blocks.append(current.rstrip())
             current = ""
             if len(blocks) == max_blocks:
@@ -132,6 +132,19 @@ def changed_files_blocks(diffs: list[dict], max_blocks: int = 2) -> tuple[list[s
         blocks.append(current.rstrip())
         used = len(lines)
     return blocks, used < len(lines)
+
+def files_fit_in_embed(diffs: list[dict]) -> bool:
+    """True when every changed file can be listed in the embed without cutting anything."""
+    for d in diffs:
+        total = (
+            len(d.get("added", []))
+            + len(d.get("removed", []))
+            + len(d.get("changed", []))
+        )
+        if total > EMBED_FILE_LIMIT:
+            return False
+    _, truncated = changed_files_blocks(diffs)
+    return not truncated
 
 
 def _depot_rows(diff: dict) -> list[tuple[str, str, str]]:
