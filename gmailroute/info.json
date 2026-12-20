@@ -1,0 +1,15 @@
+{
+    "name": "GmailRoute",
+    "short": "Route incoming Gmail messages to a Discord channel",
+    "description": "Polls a configured Gmail mailbox over IMAP (using a Google App Password) and forwards new incoming emails, previews, and small attachments to a designated Discord channel. Owner-only configuration.",
+    "end_user_data_statement": "This cog stores the owner-configured Gmail address, App Password, target Discord channel ID, and IMAP UID cursor in Red Config.",
+    "install_msg": "GmailRoute installed. Run `[p]gmail setup <email> <app_password> #channel` (owner-only; use a Google App Password).",
+    "author": ["Sablinova"],
+    "required_cogs": {},
+    "requirements": [],
+    "tags": ["gmail", "email", "notifications", "routing"],
+    "min_bot_version": "3.5.0",
+    "hidden": false,
+    "disabled": false,
+    "type": "COG"
+}
