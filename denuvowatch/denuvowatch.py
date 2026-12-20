@@ -77,7 +77,7 @@ _tls = threading.local()
 
 # ─── Steam helpers ─────────────────────────────────────────────────────────
 def format_size(size_bytes: int) -> str:
-    """Shared with the manifest diffs, so units match everywhere (KiB/MiB/GiB)."""
+    """Shared with the manifest diffs, so units match everywhere (KB/MB/GB)."""
     return sf.format_size(size_bytes)
 
 
@@ -536,29 +536,22 @@ def build_denuvo_embed(appid: int, change_type: str, old: dict, new: dict) -> di
 
 
 def _add_file_change_fields(embed: discord.Embed, diffs: list) -> None:
-    """Add 'Changed depots' and 'Changed files' fields from manifest diffs."""
+    """Add 'Changed Files' to the embed when everything fits; otherwise point to the txt."""
     if not diffs:
         return
 
-    summary = sf.depot_summary_lines(diffs)
-    if summary:
-        embed.add_field(name="\u200b", value="\u200b", inline=False)
+    if sf.files_fit_in_embed(diffs):
+        blocks, _ = sf.changed_files_blocks(diffs)
+        for i, block in enumerate(blocks):
+            embed.add_field(
+                name="Changed Files" if i == 0 else "Changed Files (cont.)",
+                value=f"```diff\n{block}\n```",
+                inline=False,
+            )
+    else:
         embed.add_field(
-            name="Changed Depots", value="\n".join(summary)[:1024], inline=False
-        )
-
-    blocks, truncated = sf.changed_files_blocks(diffs)
-    if not blocks:
-        return
-    for i, block in enumerate(blocks):
-        suffix = (
-            "\n*Full list in the attached changelist.*"
-            if truncated and i == len(blocks) - 1
-            else ""
-        )
-        embed.add_field(
-            name="Changed Files" if i == 0 else "Changed Files (cont.)",
-            value=f"```diff\n{block}\n```{suffix}"[:1024],
+            name="Changed Files",
+            value="Too many changes to list here. Full list in the attached changelist.",
             inline=False,
         )
 
@@ -1474,9 +1467,13 @@ class DenuvoWatch(commands.Cog):
                             appid_str,
                             build_depot_embed(appid, old_build, new_build, new),
                             mention=True,
-                            attachments=sf.changelist_attachments(
-                                appid, new_build, diffs, new.get("name", ""),
-                                previous_build_id=old_build,
+                            attachments=(
+                                []
+                                if sf.files_fit_in_embed(diffs)
+                                else sf.changelist_attachments(
+                                    appid, new_build, diffs, new.get("name", ""),
+                                    previous_build_id=old_build,
+                                )
                             ),
                         )
                         changes = True
@@ -3034,7 +3031,6 @@ class DenuvoWatch(commands.Cog):
     @owner_only()
     async def dtest(self, ctx: commands.Context, appid: int = 730):
         """Run a live, non-destructive self-test of DenuvoWatch and its sidecar."""
-        import time
 
         async with ctx.typing():
             checks: list[tuple[str, bool, str]] = []
