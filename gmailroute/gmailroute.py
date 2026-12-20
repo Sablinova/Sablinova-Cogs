@@ -373,7 +373,7 @@ def _imap_fetch_latest(
         if typ != "OK" or not data or not data[0]:
             return uid_validity, []
         all_uids = [int(x) for x in data[0].split() if x.isdigit()]
-        target = all_uids[-max(1, min(count, 3)):]
+        target = all_uids[-max(1, min(count, 10)):]
         fetched: List[Tuple[int, bytes]] = []
         for uid in target:
             ftyp, fdata = conn.uid("fetch", str(uid), "(BODY.PEEK[])")
@@ -984,19 +984,29 @@ class GmailRoute(commands.Cog):
     @cmd_gmail.command(name="latest")
     @commands.is_owner()
     async def cmd_gmail_latest(self, ctx: commands.Context, count: int = 1) -> None:
-        """Fetch and post the latest 1-3 emails to the configured channel."""
+        """Fetch and post the latest 1-3 non-ignored emails to the configured channel."""
         cfg = await self.config.all()
         if not cfg.get("gmail_address") or not cfg.get("app_password") or not cfg.get("channel_id"):
             await ctx.send("⚠️ Configure Gmail and target channel first (`gmail setup`).")
             return
         ch = self.bot.get_channel(int(cfg["channel_id"])) or await self.bot.fetch_channel(int(cfg["channel_id"]))
+        ignored = [str(s).strip().lower() for s in (cfg.get("ignore_senders") or []) if str(s).strip()]
+        want = max(1, min(count, 3))
         async with ctx.typing():
             _val, msgs = await asyncio.to_thread(
-                _imap_fetch_latest, cfg["gmail_address"], cfg["app_password"], cfg.get("folder") or "INBOX", count
+                _imap_fetch_latest, cfg["gmail_address"], cfg["app_password"], cfg.get("folder") or "INBOX", want + 5
             )
+            filtered: List[Tuple[int, bytes]] = []
             for uid, raw in msgs:
+                parsed_meta = email.message_from_bytes(raw)
+                sender_raw = _decode_mime_words(parsed_meta.get("From")).lower()
+                if any(pat in sender_raw for pat in ignored):
+                    continue
+                filtered.append((uid, raw))
+            chosen = filtered[-want:]
+            for uid, raw in chosen:
                 await self._post_email(ch, uid, raw, record_vote_entry=False)
-        await ctx.send(f"✅ Posted `{len(msgs)}` latest email(s) to {ch.mention}.")
+        await ctx.send(f"✅ Posted `{len(chosen)}` latest entry/entries to {ch.mention}.")
 
     @cmd_gmail.group(name="ignore", invoke_without_command=True)
     @commands.is_owner()
