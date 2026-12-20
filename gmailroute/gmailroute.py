@@ -82,6 +82,7 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
     html_parts: List[str] = []
     attachments: List[Tuple[str, bytes]] = []
     skipped_attachments: List[str] = []
+    inline_counter = 0
 
     if msg.is_multipart():
         for part in msg.walk():
@@ -91,13 +92,21 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
             disp = (part.get("Content-Disposition") or "").lower()
             fname = _decode_mime_words(part.get_filename())
 
-            if "attachment" in disp or fname:
+            is_non_text = not ctype.startswith("text/")
+            if "attachment" in disp or fname or is_non_text:
                 payload = part.get_payload(decode=True) or b""
-                display_name = fname or f"attachment.{ctype.split('/')[-1] or 'bin'}"
-                if 0 < len(payload) <= MAX_ATTACHMENT_BYTES and len(attachments) < MAX_ATTACHMENTS_PER_MSG:
-                    attachments.append((display_name, payload))
-                elif payload:
-                    skipped_attachments.append(f"{display_name} ({len(payload) // 1024} KB)")
+                if not payload:
+                    continue
+                if not fname:
+                    inline_counter += 1
+                    ext = ctype.split("/")[-1].split(";")[0].strip() or "bin"
+                    if ext == "jpeg":
+                        ext = "jpg"
+                    fname = f"inline-{inline_counter}.{ext}"
+                if len(payload) <= MAX_ATTACHMENT_BYTES and len(attachments) < MAX_ATTACHMENTS_PER_MSG:
+                    attachments.append((fname, payload))
+                else:
+                    skipped_attachments.append(f"{fname} ({len(payload) // 1024} KB)")
                 continue
 
             payload = part.get_payload(decode=True)
@@ -129,13 +138,19 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
     if not body and html_parts:
         body = _html_to_text("\n\n".join(html_parts))
 
+    if attachments and body:
+        body = re.sub(r"(?im)^\[image:\s*[^\]]+\]\s*$", "", body).strip()
+
+    if not body:
+        body = "(Image attached)" if attachments else "(Empty message body)"
+
     return {
         "subject": subject,
         "from": sender,
         "to": to_addr,
         "date_raw": date_raw,
         "dt": parsed_dt,
-        "body": body or "(Empty message body)",
+        "body": body,
         "attachments": attachments,
         "skipped_attachments": skipped_attachments,
     }
@@ -261,6 +276,7 @@ class GmailRoute(commands.Cog):
             uid_validity=0,
             ping_role_id=0,
             ping_user_id=0,
+            ignore_senders=["no-reply@accounts.google.com"],
             last_error="",
             last_check_ts=0,
             routed_count=0,
@@ -302,8 +318,12 @@ class GmailRoute(commands.Cog):
         else:
             body_preview = body
 
+        first_image_name: Optional[str] = None
         for fname, data in parsed["attachments"]:
-            files.append(discord.File(io.BytesIO(data), filename=fname))
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname) or "attachment.bin"
+            files.append(discord.File(io.BytesIO(data), filename=safe_name))
+            if first_image_name is None and safe_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+                first_image_name = safe_name
 
         embed = discord.Embed(
             title=parsed["subject"][:256],
@@ -315,6 +335,8 @@ class GmailRoute(commands.Cog):
         if parsed["to"]:
             embed.add_field(name="To", value=parsed["to"][:256], inline=True)
         embed.add_field(name="UID", value=f"`{uid}`", inline=True)
+        if first_image_name:
+            embed.set_image(url=f"attachment://{first_image_name}")
         if parsed["skipped_attachments"]:
             embed.add_field(
                 name="Skipped Attachments (>7 MB or >3 files)",
@@ -373,9 +395,15 @@ class GmailRoute(commands.Cog):
                 ping_parts.append(f"<@{cfg['ping_user_id']}>")
             ping_text = " ".join(ping_parts)
 
+            ignored = [str(s).strip().lower() for s in (cfg.get("ignore_senders") or []) if str(s).strip()]
             sent = 0
             highest_sent = last_uid
             for uid, raw_bytes in messages:
+                parsed_meta = email.message_from_bytes(raw_bytes)
+                sender_raw = _decode_mime_words(parsed_meta.get("From")).lower()
+                if any(pat in sender_raw for pat in ignored):
+                    highest_sent = max(highest_sent, uid)
+                    continue
                 await self._post_email(channel, uid, raw_bytes, ping_text=ping_text)
                 highest_sent = max(highest_sent, uid)
                 sent += 1
@@ -591,3 +619,37 @@ class GmailRoute(commands.Cog):
             for uid, raw in msgs:
                 await self._post_email(ch, uid, raw)
         await ctx.send(f"✅ Posted `{len(msgs)}` latest email(s) to {ch.mention}.")
+
+    @cmd_gmail.group(name="ignore", invoke_without_command=True)
+    @commands.is_owner()
+    async def cmd_gmail_ignore(self, ctx: commands.Context) -> None:
+        """List ignored sender patterns (skipped when routing emails)."""
+        if ctx.invoked_subcommand is not None:
+            return
+        ignored = await self.config.ignore_senders() or []
+        if not ignored:
+            await ctx.send("No ignored senders configured.")
+            return
+        await ctx.send("**Ignored Gmail Senders:**\n" + "\n".join(f"• `{s}`" for s in ignored))
+
+    @cmd_gmail_ignore.command(name="add")
+    @commands.is_owner()
+    async def cmd_gmail_ignore_add(self, ctx: commands.Context, *, pattern: str) -> None:
+        """Ignore emails whose From header contains this email/domain."""
+        clean = pattern.strip().lower()
+        async with self.config.ignore_senders() as lst:
+            if clean not in lst:
+                lst.append(clean)
+        await ctx.send(f"✅ Added `{clean}` to ignored senders.")
+
+    @cmd_gmail_ignore.command(name="remove", aliases=["rm", "del"])
+    @commands.is_owner()
+    async def cmd_gmail_ignore_remove(self, ctx: commands.Context, *, pattern: str) -> None:
+        """Remove a sender pattern from the ignore list."""
+        clean = pattern.strip().lower()
+        async with self.config.ignore_senders() as lst:
+            if clean in lst:
+                lst.remove(clean)
+                await ctx.send(f"🗑️ Removed `{clean}` from ignored senders.")
+                return
+        await ctx.send(f"ℹ️ `{clean}` was not in the ignore list.")
