@@ -1,4 +1,4 @@
-"""GmailRoute — route incoming Gmail messages to a Discord channel over IMAP."""
+"""GmailRoute — route incoming Gmail messages & Showdown contest entries to Discord with voting."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import datetime
 import email
 from email.header import decode_header
 from email.message import Message
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 import html as _html
 import imaplib
 import io
@@ -65,8 +65,9 @@ def _html_to_text(raw_html: str) -> str:
 
 def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
     msg: Message = email.message_from_bytes(raw_bytes)
-    subject = _decode_mime_words(msg.get("Subject")) or "(No Subject)"
+    subject = _decode_mime_words(msg.get("Subject")).replace("\r", " ").replace("\n", " ").strip() or "(No Subject)"
     sender = _decode_mime_words(msg.get("From")) or "Unknown Sender"
+    sender_name, sender_email = parseaddr(sender)
     to_addr = _decode_mime_words(msg.get("To")) or ""
     date_raw = msg.get("Date") or ""
     parsed_dt: Optional[datetime.datetime] = None
@@ -144,16 +145,114 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
     if not body:
         body = "(Image attached)" if attachments else "(Empty message body)"
 
+    links: List[str] = []
+    for url in re.findall(r"https?://[^\s<>\"')]+", body):
+        clean_url = url.rstrip(".,;:!?")
+        if clean_url not in links:
+            links.append(clean_url)
+
     return {
         "subject": subject,
         "from": sender,
+        "sender_name": sender_name.strip(),
+        "sender_email": sender_email.strip().lower(),
         "to": to_addr,
         "date_raw": date_raw,
         "dt": parsed_dt,
         "body": body,
+        "links": links[:5],
         "attachments": attachments,
         "skipped_attachments": skipped_attachments,
     }
+
+
+def _extract_discord_candidates(subject: str, body: str, sender_name: str) -> Tuple[List[int], List[str]]:
+    """Extract possible Discord snowflake IDs and usernames from subject/body/sender."""
+    combined = f"{subject}\n{body}"
+    ids: List[int] = []
+    for m in re.finditer(r"(?:discord\s*(?:id)?\s*[:=\-]?\s*|<@!?|)(\d{17,20})\b", combined, re.IGNORECASE):
+        uid = int(m.group(1))
+        if uid not in ids:
+            ids.append(uid)
+
+    handles: List[str] = []
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip().strip(",;:!?()[]{}<>\"'` ").lstrip("@")
+        if not cleaned or len(cleaned) < 2 or len(cleaned) > 37:
+            return
+        if "@" in cleaned:
+            return
+        for cand in (cleaned, cleaned.rstrip(".")):
+            if cand and len(cand) >= 2 and cand.lower() not in [h.lower() for h in handles]:
+                handles.append(cand)
+
+    # 1. Explicit labeled Discord username/ID
+    for pat in (
+        r"(?i)discord\s*(?:user\s*name|username|user|name|id|tag|handle)?\s*[:=\-]\s*@?([^\s,;)\]\n]+)",
+        r"(?i)(?:my\s+discord(?:\s+name)?\s+is|usu[aá]rio(?:\s+do\s+discord)?)\s*[:=\-]?\s*@?([^\s,;)\]\n]+)",
+        r"(?i)(?:dc|ig)\s*[:=]\s*@?([^\s,;)\]\n]+)",
+    ):
+        for m in re.finditer(pat, combined):
+            _add(m.group(1))
+
+    # 2. @mentions in text
+    for m in re.finditer(r"(?<![A-Za-z0-9._])@([A-Za-z0-9_.]{2,32})", combined):
+        _add(m.group(1))
+
+    # 3. Parenthesized / slash / trailing tokens in subject (e.g., (avelisia/sachiro), (pene965, ...), - n3ur000)
+    for m in re.finditer(r"\(([^)]+)\)", subject):
+        for tok in re.split(r"[/,;|\s]+", m.group(1)):
+            _add(tok)
+    if " - " in subject:
+        _add(subject.rsplit(" - ", 1)[-1])
+
+    # 4. Sender display name as fallback
+    if sender_name:
+        _add(sender_name)
+        for tok in sender_name.split():
+            _add(tok)
+
+    return ids, handles
+
+
+def _resolve_discord_member(
+    guild: Optional[discord.Guild],
+    subject: str,
+    body: str,
+    sender_name: str,
+) -> Tuple[Optional[discord.Member], Optional[str]]:
+    ids, handles = _extract_discord_candidates(subject, body, sender_name)
+    hint = handles[0] if handles else (str(ids[0]) if ids else None)
+    if guild is None:
+        return None, hint
+
+    for uid in ids:
+        member = guild.get_member(uid)
+        if member is not None:
+            return member, member.name
+
+    # Exact username match first, then global_name / display_name
+    by_name = {m.name.lower(): m for m in guild.members}
+    by_global = {m.global_name.lower(): m for m in guild.members if m.global_name}
+    by_nick = {m.display_name.lower(): m for m in guild.members}
+
+    for h in handles:
+        low = h.lower()
+        for variant in (low, low.rstrip(".")):
+            if variant in by_name:
+                m = by_name[variant]
+                return m, m.name
+    for h in handles:
+        low = h.lower()
+        if low in by_global:
+            m = by_global[low]
+            return m, m.name
+        if low in by_nick:
+            m = by_nick[low]
+            return m, m.name
+
+    return None, hint
 
 
 def _mask_email(addr: str) -> str:
@@ -166,7 +265,7 @@ def _mask_email(addr: str) -> str:
 
 
 def _imap_connect_and_select(user: str, password: str, folder: str) -> Tuple[imaplib.IMAP4_SSL, int]:
-    conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=20)
+    conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=25)
     conn.login(user, password)
     typ, _data = conn.select(f'"{folder}"' if " " in folder or "[" in folder else folder, readonly=True)
     if typ != "OK":
@@ -190,10 +289,8 @@ def _imap_fetch_new(
     saved_validity: int,
     max_batch: int = 10,
 ) -> Tuple[int, int, List[Tuple[int, bytes]]]:
-    """Blocking IMAP poll. Returns (new_uid_validity, new_highest_uid, [(uid, raw_bytes), ...])."""
     conn, uid_validity = _imap_connect_and_select(user, password, folder)
     try:
-        # Reset cursor if mailbox UIDVALIDITY changed or first run
         if saved_validity and uid_validity and saved_validity != uid_validity:
             last_uid = 0
 
@@ -207,7 +304,6 @@ def _imap_fetch_new(
 
         tip_uid = all_uids[-1]
         if last_uid <= 0:
-            # First run: start from current tip so we don't flood old emails
             return uid_validity, tip_uid, []
 
         pending = [u for u in all_uids if u > last_uid][:max_batch]
@@ -222,6 +318,42 @@ def _imap_fetch_new(
                     break
         new_tip = fetched[-1][0] if fetched else last_uid
         return uid_validity, new_tip, fetched
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _imap_fetch_all_uids(user: str, password: str, folder: str) -> Tuple[int, List[int]]:
+    conn, uid_validity = _imap_connect_and_select(user, password, folder)
+    try:
+        typ, data = conn.uid("search", None, "ALL")
+        if typ != "OK" or not data or not data[0]:
+            return uid_validity, []
+        return uid_validity, [int(x) for x in data[0].split() if x.isdigit()]
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _imap_fetch_batch(user: str, password: str, folder: str, uids: List[int]) -> List[Tuple[int, bytes]]:
+    if not uids:
+        return []
+    conn, _ = _imap_connect_and_select(user, password, folder)
+    try:
+        fetched: List[Tuple[int, bytes]] = []
+        for uid in uids:
+            ftyp, fdata = conn.uid("fetch", str(uid), "(BODY.PEEK[])")
+            if ftyp != "OK" or not fdata:
+                continue
+            for item in fdata:
+                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                    fetched.append((uid, bytes(item[1])))
+                    break
+        return fetched
     finally:
         try:
             conn.logout()
@@ -259,8 +391,76 @@ def _imap_fetch_latest(
             pass
 
 
+class ShowdownVoteView(discord.ui.View):
+    """Persistent Vote button attached to every routed Showdown entry."""
+
+    def __init__(self, cog: "GmailRoute", vote_count: int = 0) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.vote_btn.label = f"Vote ({vote_count})"
+
+    @discord.ui.button(
+        label="Vote (0)",
+        style=discord.ButtonStyle.primary,
+        emoji="⭐",
+        custom_id="gmailroute:showdown_vote",
+    )
+    async def vote_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.message is None:
+            await interaction.response.send_message("Message not found.", ephemeral=True)
+            return
+        msg_key = str(interaction.message.id)
+        voter_id = interaction.user.id
+
+        async with self.cog._vote_lock:
+            entries = await self.cog.config.entries()
+            entry = entries.get(msg_key)
+            if entry is None:
+                entry = {
+                    "uid": 0,
+                    "subject": (interaction.message.embeds[0].title if interaction.message.embeds else "") or "Entry",
+                    "sender_email": "",
+                    "discord_user_id": 0,
+                    "jump_url": interaction.message.jump_url,
+                    "voters": [],
+                }
+            voters: List[int] = [int(v) for v in (entry.get("voters") or [])]
+            if voter_id in voters:
+                voters.remove(voter_id)
+                added = False
+            else:
+                voters.append(voter_id)
+                added = True
+            entry["voters"] = voters
+            entry["jump_url"] = interaction.message.jump_url
+            entries[msg_key] = entry
+            await self.cog.config.entries.set(entries)
+            new_count = len(voters)
+
+        new_view = ShowdownVoteView(self.cog, vote_count=new_count)
+        try:
+            await interaction.response.edit_message(view=new_view)
+        except Exception:
+            try:
+                await interaction.followup.send(
+                    "✅ Vote added!" if added else "🗑️ Vote removed.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return
+
+        try:
+            await interaction.followup.send(
+                f"{'⭐ Vote recorded!' if added else '🗑️ Vote removed.'} (Total: **{new_count}**)",
+                ephemeral=True,
+            )
+        except Exception:
+            pass
+
+
 class GmailRoute(commands.Cog):
-    """Route incoming Gmail messages into a Discord channel."""
+    """Route incoming Gmail messages & Showdown contest entries into Discord with voting."""
 
     def __init__(self, bot: Red) -> None:
         self.bot = bot
@@ -276,15 +476,19 @@ class GmailRoute(commands.Cog):
             uid_validity=0,
             ping_role_id=0,
             ping_user_id=0,
-            ignore_senders=["no-reply@accounts.google.com"],
+            ignore_senders=["no-reply@accounts.google.com", "no-reply@google.com"],
             last_error="",
             last_check_ts=0,
             routed_count=0,
+            routed_uids=[],
+            entries={},
         )
         self._poll_task: Optional[asyncio.Task] = None
         self._poll_lock = asyncio.Lock()
+        self._vote_lock = asyncio.Lock()
 
     async def cog_load(self) -> None:
+        self.bot.add_view(ShowdownVoteView(self, vote_count=0))
         self._poll_task = asyncio.create_task(self._poll_loop())
 
     async def cog_unload(self) -> None:
@@ -307,14 +511,23 @@ class GmailRoute(commands.Cog):
                 await self.config.last_error.set(f"{type(err).__name__}: {str(err)[:160]}")
             await asyncio.sleep(interval)
 
-    async def _post_email(self, channel: discord.TextChannel, uid: int, raw_bytes: bytes, ping_text: str = "") -> None:
+    async def _post_email(
+        self,
+        channel: discord.TextChannel,
+        uid: int,
+        raw_bytes: bytes,
+        *,
+        entry_number: Optional[int] = None,
+        ping_text: str = "",
+        record_vote_entry: bool = True,
+    ) -> discord.Message:
         parsed = _extract_email_parts(raw_bytes)
         body = parsed["body"]
         files: List[discord.File] = []
 
-        if len(body) > 3600:
-            files.append(discord.File(io.BytesIO(body.encode("utf-8")), filename=f"email-{uid}.txt"))
-            body_preview = body[:3550].rstrip() + "\n\n*(Full email attached as `email-{}.txt`)*".format(uid)
+        if len(body) > 3500:
+            files.append(discord.File(io.BytesIO(body.encode("utf-8")), filename=f"letter-{uid}.txt"))
+            body_preview = body[:3450].rstrip() + f"\n\n*(Full letter attached as `letter-{uid}.txt`)*"
         else:
             body_preview = body
 
@@ -325,32 +538,68 @@ class GmailRoute(commands.Cog):
             if first_image_name is None and safe_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
                 first_image_name = safe_name
 
+        guild = getattr(channel, "guild", None)
+        member, hint = _resolve_discord_member(guild, parsed["subject"], body, parsed["sender_name"])
+
+        title_prefix = f"🎄 Entry #{entry_number} — " if entry_number else "🎄 "
         embed = discord.Embed(
-            title=parsed["subject"][:256],
+            title=(title_prefix + parsed["subject"])[:256],
             description=body_preview,
-            color=0xEA4335,
+            color=0xDC2626,
             timestamp=parsed["dt"] or datetime.datetime.now(datetime.timezone.utc),
         )
-        embed.set_author(name=f"Gmail • {parsed['from'][:240]}")
-        if parsed["to"]:
-            embed.add_field(name="To", value=parsed["to"][:256], inline=True)
-        embed.add_field(name="UID", value=f"`{uid}`", inline=True)
-        if first_image_name:
-            embed.set_image(url=f"attachment://{first_image_name}")
+        embed.set_author(name=f"From: {parsed['from'][:240]}")
+
+        if member is not None:
+            participant_val = f"{member.mention} (`@{member.name}`)"
+        elif hint:
+            participant_val = f"`{hint}` *(not matched in server)*"
+        else:
+            participant_val = "*Not specified*"
+        embed.add_field(name="Discord Participant", value=participant_val, inline=True)
+        embed.add_field(name="Email UID", value=f"`{uid}`", inline=True)
+
+        if parsed["links"]:
+            embed.add_field(
+                name="🔗 Links in Letter",
+                value="\n".join(parsed["links"])[:1024],
+                inline=False,
+            )
         if parsed["skipped_attachments"]:
             embed.add_field(
                 name="Skipped Attachments (>7 MB or >3 files)",
                 value=", ".join(parsed["skipped_attachments"])[:1024],
                 inline=False,
             )
-        embed.set_footer(text="GmailRoute")
+        if first_image_name:
+            embed.set_image(url=f"attachment://{first_image_name}")
+        embed.set_footer(text="Pub's Christmas Showdown • Click ⭐ Vote below")
 
-        await channel.send(
+        view = ShowdownVoteView(self, vote_count=0)
+        msg = await channel.send(
             content=ping_text or None,
             embed=embed,
             files=files,
+            view=view,
             allowed_mentions=discord.AllowedMentions(roles=True, users=True, everyone=False),
         )
+
+        if record_vote_entry:
+            async with self._vote_lock:
+                entries = await self.config.entries()
+                entries[str(msg.id)] = {
+                    "uid": uid,
+                    "entry_number": entry_number or 0,
+                    "subject": parsed["subject"][:120],
+                    "sender_email": parsed["sender_email"],
+                    "discord_user_id": member.id if member else 0,
+                    "discord_hint": hint or "",
+                    "jump_url": msg.jump_url,
+                    "voters": [],
+                }
+                await self.config.entries.set(entries)
+
+        return msg
 
     async def _check_once(self) -> int:
         async with self._poll_lock:
@@ -396,20 +645,36 @@ class GmailRoute(commands.Cog):
             ping_text = " ".join(ping_parts)
 
             ignored = [str(s).strip().lower() for s in (cfg.get("ignore_senders") or []) if str(s).strip()]
+            routed_uids = set(int(u) for u in (cfg.get("routed_uids") or []))
+            routed_count = int(cfg.get("routed_count") or 0)
+
             sent = 0
             highest_sent = last_uid
             for uid, raw_bytes in messages:
+                if uid in routed_uids:
+                    highest_sent = max(highest_sent, uid)
+                    continue
                 parsed_meta = email.message_from_bytes(raw_bytes)
                 sender_raw = _decode_mime_words(parsed_meta.get("From")).lower()
                 if any(pat in sender_raw for pat in ignored):
                     highest_sent = max(highest_sent, uid)
+                    routed_uids.add(uid)
                     continue
-                await self._post_email(channel, uid, raw_bytes, ping_text=ping_text)
+                routed_count += 1
+                await self._post_email(
+                    channel,
+                    uid,
+                    raw_bytes,
+                    entry_number=routed_count,
+                    ping_text=ping_text,
+                )
+                routed_uids.add(uid)
                 highest_sent = max(highest_sent, uid)
                 sent += 1
 
             await self.config.last_uid.set(highest_sent)
-            await self.config.routed_count.set(int(cfg.get("routed_count") or 0) + sent)
+            await self.config.routed_count.set(routed_count)
+            await self.config.routed_uids.set(sorted(routed_uids))
             return sent
 
     @commands.group(name="gmail", aliases=["gmailroute"], invoke_without_command=True)
@@ -448,9 +713,11 @@ class GmailRoute(commands.Cog):
             name="Commands (Owner Only)",
             value=(
                 f"`{p}gmail setup <email> <app_password> [#channel]`\n"
-                f"`{p}gmail channel <#channel>` • `{p}gmail folder <INBOX>` • `{p}gmail interval <sec>`\n"
-                f"`{p}gmail ping <@role|@user|clear>` • `{p}gmail enable` / `disable`\n"
-                f"`{p}gmail check` • `{p}gmail test` • `{p}gmail latest [1-3]`"
+                f"`{p}gmail backfill` — send all old unrouted emails to the channel\n"
+                f"`{p}gmail leaderboard` — show top voted entries\n"
+                f"`{p}gmail link <message_id> <@user>` — link a participant manually\n"
+                f"`{p}gmail channel <#channel>` • `{p}gmail ping <@role|@user|clear>`\n"
+                f"`{p}gmail ignore [add|remove]` • `{p}gmail check` • `{p}gmail test` • `{p}gmail latest [1-3]`"
             ),
             inline=False,
         )
@@ -486,7 +753,7 @@ class GmailRoute(commands.Cog):
             except Exception as err:
                 await ctx.send(
                     f"❌ Gmail IMAP login failed: `{type(err).__name__}: {str(err)[:160]}`\n"
-                    "Make sure IMAP is enabled in Gmail and you are using a **Google App Password** (not your main password)."
+                    "Make sure IMAP is enabled in Gmail and you are using a **Google App Password**."
                 )
                 return
 
@@ -502,8 +769,119 @@ class GmailRoute(commands.Cog):
         ch_label = target_ch.mention if target_ch else "not set (use `gmail channel #channel`)"
         await ctx.send(
             f"✅ GmailRoute connected to `{_mask_email(clean_email)}` and enabled!\n"
-            f"• Routing new emails in `{folder}` → {ch_label} (cursor at UID `{tip_uid}`)."
+            f"• Routing new emails in `{folder}` → {ch_label} (cursor at UID `{tip_uid}`).\n"
+            f"• Run `{ctx.clean_prefix}gmail backfill` if you also want to send all older emails."
         )
+
+    @cmd_gmail.command(name="backfill", aliases=["sendall", "syncold"])
+    @commands.is_owner()
+    async def cmd_gmail_backfill(self, ctx: commands.Context) -> None:
+        """Send all unrouted old emails from Gmail into the target channel (skips ignored senders & duplicates)."""
+        cfg = await self.config.all()
+        user = (cfg.get("gmail_address") or "").strip()
+        pw = (cfg.get("app_password") or "").strip()
+        folder = (cfg.get("folder") or "INBOX").strip()
+        ch_id = int(cfg.get("channel_id") or 0)
+        if not user or not pw or not ch_id:
+            await ctx.send("⚠️ Configure Gmail and target channel first.")
+            return
+
+        channel = self.bot.get_channel(ch_id) or await self.bot.fetch_channel(ch_id)
+        async with self._poll_lock:
+            status_msg = await ctx.send(f"⏳ Scanning `{folder}` for unrouted emails...")
+            uid_validity, all_uids = await asyncio.to_thread(_imap_fetch_all_uids, user, pw, folder)
+            routed_uids = set(int(u) for u in (await self.config.routed_uids() or []))
+            pending_uids = [u for u in all_uids if u not in routed_uids]
+            if not pending_uids:
+                await status_msg.edit(content="✅ All emails in this folder have already been routed.")
+                return
+
+            await status_msg.edit(content=f"📬 Routing `{len(pending_uids)}` email(s) to {channel.mention}...")
+            ignored = [str(s).strip().lower() for s in (await self.config.ignore_senders() or []) if str(s).strip()]
+            routed_count = int(await self.config.routed_count() or 0)
+            sent = 0
+            skipped = 0
+
+            for start in range(0, len(pending_uids), 10):
+                batch = pending_uids[start : start + 10]
+                msgs = await asyncio.to_thread(_imap_fetch_batch, user, pw, folder, batch)
+                for uid, raw_bytes in msgs:
+                    parsed_meta = email.message_from_bytes(raw_bytes)
+                    sender_raw = _decode_mime_words(parsed_meta.get("From")).lower()
+                    if any(pat in sender_raw for pat in ignored):
+                        routed_uids.add(uid)
+                        skipped += 1
+                        continue
+                    routed_count += 1
+                    await self._post_email(channel, uid, raw_bytes, entry_number=routed_count)
+                    routed_uids.add(uid)
+                    sent += 1
+                    await asyncio.sleep(1.1)
+
+                await self.config.routed_uids.set(sorted(routed_uids))
+                await self.config.routed_count.set(routed_count)
+                if all_uids:
+                    await self.config.last_uid.set(max(int(await self.config.last_uid() or 0), batch[-1]))
+
+            if uid_validity:
+                await self.config.uid_validity.set(uid_validity)
+
+            await status_msg.edit(
+                content=f"✅ Backfill complete! Sent **{sent}** entry/entries to {channel.mention} (`{skipped}` ignored)."
+            )
+
+    @cmd_gmail.command(name="leaderboard", aliases=["top", "votes", "lb"])
+    @commands.is_owner()
+    async def cmd_gmail_leaderboard(self, ctx: commands.Context, limit: int = 15) -> None:
+        """Show the current Showdown voting leaderboard."""
+        entries = await self.config.entries()
+        if not entries:
+            await ctx.send("No voted entries recorded yet.")
+            return
+
+        ranked = sorted(
+            entries.items(),
+            key=lambda kv: (len(kv[1].get("voters") or []), -int(kv[1].get("uid") or 0)),
+            reverse=True,
+        )
+        lines: List[str] = []
+        for idx, (msg_id, info) in enumerate(ranked[: max(1, min(limit, 25))], 1):
+            votes = len(info.get("voters") or [])
+            uid = info.get("discord_user_id")
+            who = f"<@{uid}>" if uid else (f"`{info.get('discord_hint')}`" if info.get("discord_hint") else info.get("sender_email") or "Unknown")
+            subj = (info.get("subject") or "Entry")[:50]
+            jump = info.get("jump_url") or ""
+            link_part = f" — [Jump]({jump})" if jump else ""
+            lines.append(f"**#{idx}** ⭐ **{votes}** — {who} • *{subj}*{link_part}")
+
+        embed = discord.Embed(
+            title="🏆 Pub's Christmas Showdown — Leaderboard",
+            description="\n".join(lines),
+            color=0xF59E0B,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_footer(text=f"Total tracked entries: {len(entries)}")
+        await ctx.send(embed=embed)
+
+    @cmd_gmail.command(name="link")
+    @commands.is_owner()
+    async def cmd_gmail_link(
+        self,
+        ctx: commands.Context,
+        message_id: int,
+        member: discord.Member,
+    ) -> None:
+        """Manually link a Discord user to a posted Showdown entry message."""
+        async with self._vote_lock:
+            entries = await self.config.entries()
+            key = str(message_id)
+            if key not in entries:
+                await ctx.send(f"❌ Entry message `{message_id}` not found.")
+                return
+            entries[key]["discord_user_id"] = member.id
+            entries[key]["discord_hint"] = member.name
+            await self.config.entries.set(entries)
+        await ctx.send(f"✅ Linked entry `{message_id}` to {member.mention}.")
 
     @cmd_gmail.command(name="channel")
     @commands.is_owner()
@@ -617,7 +995,7 @@ class GmailRoute(commands.Cog):
                 _imap_fetch_latest, cfg["gmail_address"], cfg["app_password"], cfg.get("folder") or "INBOX", count
             )
             for uid, raw in msgs:
-                await self._post_email(ch, uid, raw)
+                await self._post_email(ch, uid, raw, record_vote_entry=False)
         await ctx.send(f"✅ Posted `{len(msgs)}` latest email(s) to {ch.mention}.")
 
     @cmd_gmail.group(name="ignore", invoke_without_command=True)
