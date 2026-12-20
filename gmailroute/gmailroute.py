@@ -23,8 +23,8 @@ log = logging.getLogger("red.sablinova.gmailroute")
 
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
-MAX_ATTACHMENT_BYTES = 7 * 1024 * 1024  # 7 MB safety cap per file
-MAX_ATTACHMENTS_PER_MSG = 3
+DEFAULT_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MSG = 5
 
 
 def _decode_mime_words(raw: Optional[str]) -> str:
@@ -63,7 +63,10 @@ def _html_to_text(raw_html: str) -> str:
     return "\n".join(out).strip()
 
 
-def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
+def _extract_email_parts(
+    raw_bytes: bytes,
+    max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+) -> Dict[str, Any]:
     msg: Message = email.message_from_bytes(raw_bytes)
     subject = _decode_mime_words(msg.get("Subject")).replace("\r", " ").replace("\n", " ").strip() or "(No Subject)"
     sender = _decode_mime_words(msg.get("From")) or "Unknown Sender"
@@ -85,6 +88,7 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
     skipped_attachments: List[str] = []
     inline_counter = 0
 
+    total_attach_bytes = 0
     if msg.is_multipart():
         for part in msg.walk():
             if part.is_multipart():
@@ -104,8 +108,13 @@ def _extract_email_parts(raw_bytes: bytes) -> Dict[str, Any]:
                     if ext == "jpeg":
                         ext = "jpg"
                     fname = f"inline-{inline_counter}.{ext}"
-                if len(payload) <= MAX_ATTACHMENT_BYTES and len(attachments) < MAX_ATTACHMENTS_PER_MSG:
+                if (
+                    len(payload) <= max_attachment_bytes
+                    and (total_attach_bytes + len(payload)) <= max_attachment_bytes
+                    and len(attachments) < MAX_ATTACHMENTS_PER_MSG
+                ):
                     attachments.append((fname, payload))
+                    total_attach_bytes += len(payload)
                 else:
                     skipped_attachments.append(f"{fname} ({len(payload) // 1024} KB)")
                 continue
@@ -511,17 +520,18 @@ class GmailRoute(commands.Cog):
                 await self.config.last_error.set(f"{type(err).__name__}: {str(err)[:160]}")
             await asyncio.sleep(interval)
 
-    async def _post_email(
+    async def _build_entry_payload(
         self,
         channel: discord.TextChannel,
         uid: int,
         raw_bytes: bytes,
         *,
         entry_number: Optional[int] = None,
-        ping_text: str = "",
-        record_vote_entry: bool = True,
-    ) -> discord.Message:
-        parsed = _extract_email_parts(raw_bytes)
+    ) -> Tuple[discord.Embed, List[discord.File], Dict[str, Any], Optional[discord.Member], Optional[str]]:
+        guild = getattr(channel, "guild", None)
+        guild_limit = int(getattr(guild, "filesize_limit", DEFAULT_MAX_ATTACHMENT_BYTES) or DEFAULT_MAX_ATTACHMENT_BYTES)
+        max_bytes = max(DEFAULT_MAX_ATTACHMENT_BYTES, min(95 * 1024 * 1024, guild_limit - 512 * 1024))
+        parsed = _extract_email_parts(raw_bytes, max_attachment_bytes=max_bytes)
         body = parsed["body"]
         files: List[discord.File] = []
 
@@ -538,7 +548,6 @@ class GmailRoute(commands.Cog):
             if first_image_name is None and safe_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
                 first_image_name = safe_name
 
-        guild = getattr(channel, "guild", None)
         member, hint = _resolve_discord_member(guild, parsed["subject"], body, parsed["sender_name"])
 
         title_prefix = f"🎄 Entry #{entry_number} — " if entry_number else "🎄 "
@@ -566,15 +575,30 @@ class GmailRoute(commands.Cog):
                 inline=False,
             )
         if parsed["skipped_attachments"]:
+            max_mb = max(1, max_bytes // (1024 * 1024))
             embed.add_field(
-                name="Skipped Attachments (>7 MB or >3 files)",
+                name=f"Skipped Attachments (>{max_mb} MB or >{MAX_ATTACHMENTS_PER_MSG} files)",
                 value=", ".join(parsed["skipped_attachments"])[:1024],
                 inline=False,
             )
         if first_image_name:
             embed.set_image(url=f"attachment://{first_image_name}")
         embed.set_footer(text="Pub's Christmas Showdown • Click ⭐ Vote below")
+        return embed, files, parsed, member, hint
 
+    async def _post_email(
+        self,
+        channel: discord.TextChannel,
+        uid: int,
+        raw_bytes: bytes,
+        *,
+        entry_number: Optional[int] = None,
+        ping_text: str = "",
+        record_vote_entry: bool = True,
+    ) -> discord.Message:
+        embed, files, parsed, member, hint = await self._build_entry_payload(
+            channel, uid, raw_bytes, entry_number=entry_number
+        )
         view = ShowdownVoteView(self, vote_count=0)
         msg = await channel.send(
             content=ping_text or None,
@@ -882,6 +906,45 @@ class GmailRoute(commands.Cog):
             entries[key]["discord_hint"] = member.name
             await self.config.entries.set(entries)
         await ctx.send(f"✅ Linked entry `{message_id}` to {member.mention}.")
+
+    @cmd_gmail.command(name="resend", aliases=["repost"])
+    @commands.is_owner()
+    async def cmd_gmail_resend(
+        self,
+        ctx: commands.Context,
+        uid: int,
+        message_id: Optional[int] = None,
+    ) -> None:
+        """Re-fetch an email UID and either edit an existing message or post it fresh."""
+        cfg = await self.config.all()
+        user = (cfg.get("gmail_address") or "").strip()
+        pw = (cfg.get("app_password") or "").strip()
+        folder = (cfg.get("folder") or "INBOX").strip()
+        ch_id = int(cfg.get("channel_id") or 0)
+        if not user or not pw or not ch_id:
+            await ctx.send("⚠️ Configure Gmail and target channel first.")
+            return
+        ch = self.bot.get_channel(ch_id) or await self.bot.fetch_channel(ch_id)
+        async with ctx.typing():
+            msgs = await asyncio.to_thread(_imap_fetch_batch, user, pw, folder, [uid])
+            if not msgs:
+                await ctx.send(f"❌ Email UID `{uid}` not found.")
+                return
+            _u, raw = msgs[0]
+            if message_id:
+                target_msg = await ch.fetch_message(message_id)
+                entries = await self.config.entries()
+                info = entries.get(str(message_id), {})
+                entry_no = info.get("entry_number") or None
+                votes = len(info.get("voters") or [])
+                embed, files, _p, _m, _h = await self._build_entry_payload(
+                    ch, uid, raw, entry_number=entry_no
+                )
+                await target_msg.edit(embed=embed, attachments=files, view=ShowdownVoteView(self, vote_count=votes))
+                await ctx.send(f"✅ Updated message `{message_id}` with UID `{uid}`.")
+            else:
+                msg = await self._post_email(ch, uid, raw, record_vote_entry=True)
+                await ctx.send(f"✅ Posted UID `{uid}` to {ch.mention} ([Jump]({msg.jump_url})).")
 
     @cmd_gmail.command(name="channel")
     @commands.is_owner()
