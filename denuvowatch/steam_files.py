@@ -106,15 +106,13 @@ def depot_summary_lines(diffs: list[dict]) -> list[str]:
 def changed_files_blocks(diffs: list[dict], max_blocks: int = 2) -> tuple[list[str], bool]:
     """Code blocks of changed files for embed fields, plus a truncation flag."""
     lines: list[str] = []
-    multi = len([d for d in diffs if not d.get("error")]) > 1
     for d in diffs:
         summary = summarize_diff(d, limit=EMBED_FILE_LIMIT, max_path=32)
         if not summary:
             continue
         # Keep every file line starting with + / - / ~ so Discord's `diff`
         # highlighting colours them; the depot gets its own header line.
-        if multi:
-            lines.append(f"depot {d['depot_id']}")
+        lines.append(f"depot {d['depot_id']}")
         lines.extend(summary)
 
     blocks: list[str] = []

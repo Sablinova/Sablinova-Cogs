@@ -35,40 +35,14 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
-# Hardcoded depot allowlists for games with region-specific depots or unknown depot
-GLOBAL_DEPOTS : set[str] = {
-    "3340991",
-    "3340992",
-    "3340993",
-    "3893181",
-    "1716751",
-}
+# Default depot filter rules (live rules are managed via `[p]denuvowatch depots` in Config)
+GLOBAL_DEPOTS: set[str] = set()
 
-DEPOT_ALLOWLIST = {
-    "491540": ["491541", "491542", "897493", "897498", "898611", "898624", "898626"],
-}
+DEPOT_ALLOWLIST: dict[str, list[str]] = {}
 
-DEPOT_BLACKLIST = {
-    "3764200": ["3764202", "3764204", "3764205", "3764206"],
-    "2424110": ["2424112"],
-    "2928600": ["2928602"],
-    "3059520": ["3059525", "3059526"],
-    "1761390": ["1887032", "1761392"],
-    "1142710": ["372533"],
-    "1029690": ["1363480", "2080150"],
-    "2169200": ["2561510"],
-    "801800": ["2217830"],
-    "2054970": ["2054972", "2054974", "2757100", "2757110", "2757150", "2757160", "2757180", "2757190", "2757200", "2757210"],
-    "1490890": ["1490892", "1490893", "1490894"],
-}
+DEPOT_BLACKLIST: dict[str, list[str]] = {}
 
-SUBDLC_APPIDS = {
-    "1364780": ["1792750", "1792751"],
-    "1273400": ["2153870"],
-    "491540": ["3544250"],
-    "2361770": ["3381250"],
-    "637650": ["977610", "771560"],
-}
+SUBDLC_APPIDS: dict[str, list[str]] = {}
 
 OSLIST_FILTER = ["windows"]
 
@@ -247,7 +221,12 @@ def parse_build(appinfo: dict) -> tuple:
     return build_of(appinfo)
 
 
-def parse_depots(appid: int, appinfo: dict, dlc_appinfos: dict | None = None) -> tuple:
+def parse_depots(
+    appid: int,
+    appinfo: dict,
+    dlc_appinfos: dict | None = None,
+    rules: dict | None = None,
+) -> tuple:
     """Build ID, push time, tracked depot manifests and depot sizes.
 
     Same filtering rules as before (global/allowlist/blacklist, language, OS,
@@ -255,14 +234,19 @@ def parse_depots(appid: int, appinfo: dict, dlc_appinfos: dict | None = None) ->
     PICS, which is where steamcmd.net got it from in the first place.
     """
     dlc_appinfos = dlc_appinfos or {}
+    rules = rules or {}
+    global_depots = set(rules.get("global_depots", GLOBAL_DEPOTS))
+    allowlist_map = rules.get("depot_allowlist", DEPOT_ALLOWLIST)
+    blacklist_map = rules.get("depot_blacklist", DEPOT_BLACKLIST)
+    subdlc_map = rules.get("subdlc_appids", SUBDLC_APPIDS)
     try:
         depots = depots_of(appinfo)
         public_branch = depots.get("branches", {}).get("public", {})
         build_id = public_branch.get("buildid")
         timeupdated = public_branch.get("timeupdated")
 
-        allowlist = DEPOT_ALLOWLIST.get(str(appid))
-        blacklist = DEPOT_BLACKLIST.get(str(appid), [])
+        allowlist = allowlist_map.get(str(appid))
+        blacklist = blacklist_map.get(str(appid), [])
         manifests = {}
         depot_sizes = {}
 
@@ -275,7 +259,7 @@ def parse_depots(appid: int, appinfo: dict, dlc_appinfos: dict | None = None) ->
         for depot_id, depot_info in depots.items():
             if not depot_id.isdigit():
                 continue
-            if depot_id in GLOBAL_DEPOTS:
+            if depot_id in global_depots:
                 continue
             if allowlist and depot_id not in allowlist:
                 continue
@@ -305,13 +289,13 @@ def parse_depots(appid: int, appinfo: dict, dlc_appinfos: dict | None = None) ->
                 depot_sizes[depot_id] = size
 
         # Merge sub-DLC depots (their appinfo is fetched in the same PICS call)
-        for dlc_appid in SUBDLC_APPIDS.get(str(appid), []):
+        for dlc_appid in subdlc_map.get(str(appid), []):
             try:
                 dlc_depots = depots_of(dlc_appinfos.get(int(dlc_appid), {}))
                 for depot_id, depot_info in dlc_depots.items():
                     if not depot_id.isdigit():
                         continue
-                    if depot_id in GLOBAL_DEPOTS:
+                    if depot_id in global_depots:
                         continue
 
                     depot_oslist = depot_info.get("config", {}).get("oslist")
@@ -809,6 +793,198 @@ class ConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="❌ Cancelled.", view=None)
 
 
+def _default_depot_rules() -> dict:
+    return {
+        "global_depots": sorted(GLOBAL_DEPOTS),
+        "depot_allowlist": {str(k): [str(v) for v in vs] for k, vs in DEPOT_ALLOWLIST.items()},
+        "depot_blacklist": {str(k): [str(v) for v in vs] for k, vs in DEPOT_BLACKLIST.items()},
+        "subdlc_appids": {str(k): [str(v) for v in vs] for k, vs in SUBDLC_APPIDS.items()},
+    }
+
+
+def _parse_id_list(raw) -> list[str]:
+    """Parse a list or comma/whitespace-separated string of numeric IDs."""
+    if isinstance(raw, list):
+        tokens = [str(x).strip() for x in raw if str(x).strip()]
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("["):
+            parsed = json.loads(text)
+            if not isinstance(parsed, list):
+                raise ValueError("Expected a list of numeric IDs.")
+            tokens = [str(x).strip() for x in parsed if str(x).strip()]
+        else:
+            tokens = [t for t in re.split(r"[\s,;]+", text) if t]
+    else:
+        raise ValueError("Expected a list or comma-separated IDs.")
+    bad = [t for t in tokens if not t.isdigit()]
+    if bad:
+        raise ValueError(f"Non-numeric ID(s): {', '.join(bad[:5])}")
+    return sorted(set(tokens))
+
+
+def _parse_id_map(raw) -> dict[str, list[str]]:
+    """Parse a dict (or JSON object string) mapping numeric AppID -> list of numeric IDs."""
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object mapping AppID to list of IDs.")
+    out: dict[str, list[str]] = {}
+    for k, v in data.items():
+        appid = str(k).strip()
+        if not appid.isdigit():
+            raise ValueError(f"AppID key `{appid}` must be numeric.")
+        if not isinstance(v, list):
+            raise ValueError(f"Value for AppID `{appid}` must be a JSON list.")
+        ids = []
+        for item in v:
+            s = str(item).strip()
+            if not s.isdigit():
+                raise ValueError(f"Entry `{s}` under AppID `{appid}` must be numeric.")
+            if s not in ids:
+                ids.append(s)
+        if ids:
+            out[appid] = ids
+    return out
+
+
+def _normalize_depot_rules(raw: dict) -> dict:
+    """Validate and normalize a complete depot_rules payload."""
+    if not isinstance(raw, dict):
+        raise ValueError("Top-level JSON must be an object.")
+    defaults = _default_depot_rules()
+    return {
+        "global_depots": _parse_id_list(raw.get("global_depots", defaults["global_depots"])),
+        "depot_allowlist": _parse_id_map(raw.get("depot_allowlist", defaults["depot_allowlist"])),
+        "depot_blacklist": _parse_id_map(raw.get("depot_blacklist", defaults["depot_blacklist"])),
+        "subdlc_appids": _parse_id_map(raw.get("subdlc_appids", defaults["subdlc_appids"])),
+    }
+
+
+def _modal_json(obj) -> str:
+    pretty = json.dumps(obj, indent=2)
+    if len(pretty) <= 4000:
+        return pretty
+    return json.dumps(obj, separators=(",", ":"))
+
+
+class DepotRulesModal(discord.ui.Modal, title="Edit Depot Rules"):
+    def __init__(self, cog: "DenuvoWatch", author_id: int, rules: dict, source_message: Optional[discord.Message] = None):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.author_id = author_id
+        self.source_message = source_message
+
+        self.global_depots_input = discord.ui.TextInput(
+            label="Global Depots (blocked everywhere)",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=4000,
+            default=", ".join(rules.get("global_depots", [])),
+            placeholder="Comma or newline separated depot IDs, e.g. 3340991, 3340992",
+        )
+        self.allowlist_input = discord.ui.TextInput(
+            label="Depot Allowlist (JSON: appid -> [depots])",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=4000,
+            default=_modal_json(rules.get("depot_allowlist", {})),
+        )
+        self.blacklist_input = discord.ui.TextInput(
+            label="Depot Blacklist (JSON: appid -> [depots])",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=4000,
+            default=_modal_json(rules.get("depot_blacklist", {})),
+        )
+        self.subdlc_input = discord.ui.TextInput(
+            label="Sub-DLC AppIDs (JSON: appid -> [dlc_appids])",
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=4000,
+            default=_modal_json(rules.get("subdlc_appids", {})),
+        )
+        self.add_item(self.global_depots_input)
+        self.add_item(self.allowlist_input)
+        self.add_item(self.blacklist_input)
+        self.add_item(self.subdlc_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This form isn't for you.", ephemeral=True)
+            return
+        try:
+            new_rules = _normalize_depot_rules(
+                {
+                    "global_depots": self.global_depots_input.value,
+                    "depot_allowlist": self.allowlist_input.value,
+                    "depot_blacklist": self.blacklist_input.value,
+                    "subdlc_appids": self.subdlc_input.value,
+                }
+            )
+        except Exception as err:
+            await interaction.response.send_message(
+                f"❌ Invalid depot rules: `{err}`", ephemeral=True
+            )
+            return
+
+        await self.cog._save_depot_rules(new_rules)
+        embed = self.cog._build_depot_rules_embed(new_rules)
+        if self.source_message is not None:
+            try:
+                await self.source_message.edit(embed=embed)
+            except discord.HTTPException:
+                pass
+        await interaction.response.send_message(
+            "✅ Depot rules updated and applied live.", embed=embed, ephemeral=True
+        )
+
+
+class DepotRulesView(discord.ui.View):
+    def __init__(self, cog: "DenuvoWatch", author_id: int, timeout: float = 180.0):
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.author_id = author_id
+        self.message: Optional[discord.Message] = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This menu isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Edit Rules", style=discord.ButtonStyle.primary)
+    async def edit_rules(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rules = await self.cog._get_depot_rules()
+        for key in ("depot_allowlist", "depot_blacklist", "subdlc_appids"):
+            if len(_modal_json(rules[key])) > 4000:
+                await interaction.response.send_message(
+                    f"❌ `{key}` is over 4000 characters and cannot fit in a Discord modal. "
+                    "Use **Export JSON** and `denuvowatch depots import` instead.",
+                    ephemeral=True,
+                )
+                return
+        await interaction.response.send_modal(
+            DepotRulesModal(self.cog, self.author_id, rules, source_message=self.message)
+        )
+
+    @discord.ui.button(label="Export JSON", style=discord.ButtonStyle.secondary)
+    async def export_json(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rules = await self.cog._get_depot_rules()
+        data = json.dumps(rules, indent=2).encode("utf-8")
+        await interaction.response.send_message(
+            file=discord.File(io.BytesIO(data), filename="depot_rules.json"),
+            ephemeral=True,
+        )
+
+    async def on_timeout(self):
+        self.clear_items()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
 # ─── Cog ───────────────────────────────────────────────────────────────────
 class DenuvoWatch(commands.Cog):
     """Tracks Denuvo status, build updates, and release dates for a Steam watchlist."""
@@ -820,6 +996,7 @@ class DenuvoWatch(commands.Cog):
             games={},      # master store: appid -> snapshot (shared across guilds)
             history={},    # master build history: appid -> {build_id: {...}}
             dcheck_allowed_users=[],   # user IDs allowed to dcheck unwatched games
+            depot_rules=None,          # None = defaults; dict overrides hardcoded depot lists
         )
         self.config.register_guild(
             watched_appids=[],      # this guild's watchlist — references into `games`
@@ -889,14 +1066,61 @@ class DenuvoWatch(commands.Cog):
         appinfo = (await self._appinfo_many([appid])).get(int(appid), {})
         return await self._run_in_pool(build_snapshot, appid, appinfo)
 
+    async def _get_depot_rules(self) -> dict:
+        stored = await self.config.depot_rules()
+        if not isinstance(stored, dict):
+            return _default_depot_rules()
+        try:
+            return _normalize_depot_rules(stored)
+        except Exception:
+            return _default_depot_rules()
+
+    async def _save_depot_rules(self, rules: dict) -> None:
+        await self.config.depot_rules.set(_normalize_depot_rules(rules))
+
+    @staticmethod
+    def _build_depot_rules_embed(rules: dict) -> discord.Embed:
+        embed = discord.Embed(
+            title="📦 Depot Filter Rules",
+            description=(
+                "Click **Edit Rules** to modify these in Discord, or use "
+                "`denuvowatch depots import` with a JSON file/block."
+            ),
+            color=discord.Color.blurple(),
+        )
+        gd = ", ".join(f"`{d}`" for d in rules.get("global_depots", [])) or "*none*"
+        embed.add_field(
+            name=f"Global Depots ({len(rules.get('global_depots', []))})",
+            value=gd[:1024],
+            inline=False,
+        )
+        for label, key in (
+            ("Depot Allowlist", "depot_allowlist"),
+            ("Depot Blacklist", "depot_blacklist"),
+            ("Sub-DLC AppIDs", "subdlc_appids"),
+        ):
+            mapping = rules.get(key, {})
+            body = json.dumps(mapping, indent=2) if mapping else "{}"
+            if len(body) > 990:
+                body = json.dumps(mapping, separators=(",", ":"))
+            if len(body) > 990:
+                body = body[:970] + "\n... (export JSON for full)"
+            embed.add_field(
+                name=f"{label} ({len(mapping)} app(s))",
+                value=f"```json\n{body}\n```",
+                inline=False,
+            )
+        return embed
+
     async def _depot_snapshot(self, appid: int) -> tuple:
         """(build_id, build_time, manifests, depot_sizes) for an app, via PICS.
 
         Sub-DLC app info is requested in the same PICS call.
         """
-        wanted = [int(appid)] + [int(x) for x in SUBDLC_APPIDS.get(str(appid), [])]
+        rules = await self._get_depot_rules()
+        wanted = [int(appid)] + [int(x) for x in rules["subdlc_appids"].get(str(appid), [])]
         infos = await self._appinfo_many(wanted)
-        return parse_depots(appid, infos.get(int(appid), {}), infos)
+        return parse_depots(appid, infos.get(int(appid), {}), infos, rules=rules)
 
     async def _run_in_pool(self, func, *args, **kwargs):
         """Run blocking Steam/HTTP work inside DenuvoWatch's bounded executor."""
@@ -1347,9 +1571,10 @@ class DenuvoWatch(commands.Cog):
 
             # One PICS request covers every app in scope (plus their sub-DLCs),
             # instead of one HTTP call per game as before.
+            rules = await self._get_depot_rules()
             wanted = [int(a) for a in target_ids]
             for a in target_ids:
-                wanted += [int(x) for x in SUBDLC_APPIDS.get(a, [])]
+                wanted += [int(x) for x in rules["subdlc_appids"].get(a, [])]
             appinfos = await self._appinfo_many(wanted)
             if not appinfos:
                 print("[DenuvoWatch] PICS returned nothing — skipping this check.")
@@ -1411,7 +1636,7 @@ class DenuvoWatch(commands.Cog):
                 if old_build and new_build and old_build != new_build:
                     changed_appids.add(appid_str)
                     _, _, new_manifests, new_depot_sizes = parse_depots(
-                        appid, appinfos.get(appid, {}), appinfos
+                        appid, appinfos.get(appid, {}), appinfos, rules=rules
                     )
                     old_manifests = old.get("manifests", {})
                     if new_manifests != old_manifests:
@@ -1585,7 +1810,7 @@ class DenuvoWatch(commands.Cog):
                 # The appinfo for every target is already in hand from the one
                 # PICS request above, so this is pure parsing — no extra calls.
                 refresh_results = [
-                    (a, *parse_depots(int(a), appinfos.get(int(a), {}), appinfos)[2:])
+                    (a, *parse_depots(int(a), appinfos.get(int(a), {}), appinfos, rules=rules)[2:])
                     for a in refresh_targets
                 ]
 
@@ -1714,9 +1939,10 @@ class DenuvoWatch(commands.Cog):
         ]
 
     @staticmethod
-    def dlc_depot_sizes(app_data: dict) -> dict[str, int]:
+    def dlc_depot_sizes(app_data: dict, global_depots: set[str] | None = None) -> dict[str, int]:
         """Depot sizes of one DLC app, from its PICS appinfo."""
         depot_sizes = {}
+        blocked_depots = global_depots if global_depots is not None else GLOBAL_DEPOTS
         try:
             app_type = (app_data.get("common", {}) or {}).get("type", "").lower()
             if app_type != "dlc":
@@ -1729,7 +1955,7 @@ class DenuvoWatch(commands.Cog):
             for depot_id, depot_info in dlc_depots.items():
                 if not depot_id.isdigit() or not isinstance(depot_info, dict):
                     continue
-                if depot_id in GLOBAL_DEPOTS:
+                if depot_id in blocked_depots:
                     continue
 
                 depot_oslist = depot_info.get("config", {}).get("oslist")
@@ -1767,9 +1993,11 @@ class DenuvoWatch(commands.Cog):
 
         # 3. One PICS request for every DLC, instead of one HTTP call each
         if all_dlc_ids:
+            rules = await self._get_depot_rules()
+            blocked_depots = set(rules["global_depots"])
             dlc_infos = await self._appinfo_many(sorted(all_dlc_ids))
             for dlc_info in dlc_infos.values():
-                depot_sizes.update(self.dlc_depot_sizes(dlc_info))
+                depot_sizes.update(self.dlc_depot_sizes(dlc_info, global_depots=blocked_depots))
 
         total_bytes = sum(depot_sizes.values())
         return total_bytes, depot_sizes
@@ -3025,6 +3253,52 @@ class DenuvoWatch(commands.Cog):
             await ctx.send(f"🗑️ Removed local depot key for `{depot_id}`.")
         else:
             await ctx.send(f"ℹ️ No local depot key stored for `{depot_id}`.")
+
+    # ── depot filter rules (owner only) ──────────────────────────────────
+    @denuvowatch.group(name="depots", invoke_without_command=True, with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depots(self, ctx: commands.Context):
+        """View and edit global_depots, depot_allowlist, depot_blacklist, and subdlc_appids."""
+        rules = await self._get_depot_rules()
+        view = DepotRulesView(self, ctx.author.id)
+        msg = await ctx.send(embed=self._build_depot_rules_embed(rules), view=view)
+        view.message = msg
+
+    @denuvowatch_depots.command(name="import", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depots_import(self, ctx: commands.Context, *, raw_json: Optional[str] = None):
+        """Replace depot filter rules from an attached JSON file or pasted JSON."""
+        if ctx.message.attachments:
+            try:
+                raw_text = (await ctx.message.attachments[0].read()).decode("utf-8")
+            except Exception as err:
+                await ctx.send(f"❌ Couldn't read attached file: `{err}`")
+                return
+        elif raw_json:
+            raw_text = raw_json.strip()
+            if raw_text.startswith("```"):
+                raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip()
+        else:
+            await ctx.send("❌ Attach a `depot_rules.json` file or paste JSON after the command.")
+            return
+
+        try:
+            payload = json.loads(raw_text)
+            new_rules = _normalize_depot_rules(payload)
+        except Exception as err:
+            await ctx.send(f"❌ Invalid depot rules JSON: `{err}`")
+            return
+
+        await self._save_depot_rules(new_rules)
+        await ctx.send("✅ Depot rules updated and applied live.", embed=self._build_depot_rules_embed(new_rules))
+
+    @denuvowatch_depots.command(name="reset", with_app_command=False)
+    @owner_only()
+    async def denuvowatch_depots_reset(self, ctx: commands.Context):
+        """Reset depot filter rules back to the built-in defaults."""
+        await self.config.depot_rules.set(None)
+        rules = await self._get_depot_rules()
+        await ctx.send("♻️ Depot rules reset to built-in defaults.", embed=self._build_depot_rules_embed(rules))
 
     # ── live self-test (owner only) ───────────────────────────────────────
     @commands.command(name="dtest", aliases=["dwtest"])
