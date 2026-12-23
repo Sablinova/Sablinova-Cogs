@@ -1076,7 +1076,67 @@ class DenuvoWatch(commands.Cog):
             return _default_depot_rules()
 
     async def _save_depot_rules(self, rules: dict) -> None:
-        await self.config.depot_rules.set(_normalize_depot_rules(rules))
+        normalized = _normalize_depot_rules(rules)
+        await self.config.depot_rules.set(normalized)
+
+        # Immediately apply updated rules to cached manifests/depot_sizes so
+        # dcheck and ddepots reflect changes without waiting for a new build_id.
+        global_depots = set(normalized.get("global_depots", []))
+        allowlist_map = normalized.get("depot_allowlist", {})
+        blacklist_map = normalized.get("depot_blacklist", {})
+        subdlc_map = normalized.get("subdlc_appids", {})
+
+        games = await self._load_games()
+        if not games:
+            return
+
+        appinfos: dict = {}
+        if self.steam.connected:
+            try:
+                all_ids = [int(a) for a in games if a.isdigit()]
+                for a in list(all_ids):
+                    for dlc_id in subdlc_map.get(str(a), []):
+                        if str(dlc_id).isdigit():
+                            all_ids.append(int(dlc_id))
+                appinfos = await self._appinfo_many(all_ids)
+            except Exception as exc:
+                print(f"[DenuvoWatch][WARN] Could not refresh PICS on rule save: {exc}")
+
+        changed = False
+        for appid_str, info in games.items():
+            if not appid_str.isdigit():
+                continue
+            appid = int(appid_str)
+            if appid in appinfos:
+                _, _, new_manifests, new_sizes = parse_depots(
+                    appid, appinfos[appid], appinfos, rules=normalized
+                )
+                if new_manifests != info.get("manifests") or new_sizes != info.get("depot_sizes"):
+                    info["manifests"] = new_manifests
+                    info["depot_sizes"] = new_sizes
+                    changed = True
+                continue
+
+            # Fallback when sidecar is offline: prune disallowed depots from cache.
+            allowlist = set(allowlist_map.get(appid_str, []))
+            blacklist = set(blacklist_map.get(appid_str, []))
+            for field in ("manifests", "depot_sizes"):
+                data = info.get(field)
+                if not isinstance(data, dict):
+                    continue
+                filtered = {
+                    did: val
+                    for did, val in data.items()
+                    if did not in global_depots
+                    and (not allowlist or did in allowlist)
+                    and (allowlist or did not in blacklist)
+                }
+                if filtered != data:
+                    info[field] = filtered
+                    changed = True
+
+        if changed:
+            await self._save_games(games)
 
     @staticmethod
     def _build_depot_rules_embed(rules: dict) -> discord.Embed:
@@ -1651,7 +1711,7 @@ class DenuvoWatch(commands.Cog):
                         changed_depots = [
                             depot_id
                             for depot_id, new_manifest_id in new_manifests.items()
-                            if old_manifests.get(depot_id)
+                            if new_manifest_id
                             and old_manifests.get(depot_id) != new_manifest_id
                         ]
                         if changed_depots:
