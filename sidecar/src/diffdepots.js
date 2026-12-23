@@ -55,7 +55,7 @@ export function diffManifestFiles(oldManifest, newManifest) {
  */
 export async function diffDepots({ appid, depots, keys, provider, limit = 6, log = () => {} }) {
   const pending = (depots ?? [])
-    .filter((d) => d && d.depot_id && d.old && d.new && d.old !== d.new)
+    .filter((d) => d && d.depot_id && d.new && (!d.old || d.old !== d.new))
     .map((d) => ({ ...d, size: Number(d.size ?? 0) }))
     .sort((a, b) => b.size - a.size);
 
@@ -63,13 +63,15 @@ export async function diffDepots({ appid, depots, keys, provider, limit = 6, log
   for (const entry of pending.slice(0, limit)) {
     const base = {
       depot_id: String(entry.depot_id),
-      old_manifest: String(entry.old),
+      old_manifest: String(entry.old || ""),
       new_manifest: String(entry.new),
     };
     try {
-      const oldManifest = await fetchDepotManifest({
-        depotId: entry.depot_id, manifestId: entry.old, keys, provider,
-      });
+      const oldManifest = entry.old
+        ? await fetchDepotManifest({
+            depotId: entry.depot_id, manifestId: entry.old, keys, provider,
+          })
+        : { files: [] };
       const newManifest = await fetchDepotManifest({
         depotId: entry.depot_id, manifestId: entry.new, keys, provider,
       });

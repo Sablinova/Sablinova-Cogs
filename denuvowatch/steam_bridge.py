@@ -159,12 +159,12 @@ class SteamBridge:
         depots = [
             {
                 "depot_id": str(depot_id),
-                "old": str(old_manifests.get(depot_id)),
+                "old": str(old_manifests.get(depot_id) or ""),
                 "new": str(new_manifest),
                 "size": int(depot_sizes.get(depot_id, 0) or 0),
             }
             for depot_id, new_manifest in (new_manifests or {}).items()
-            if old_manifests.get(depot_id) and old_manifests.get(depot_id) != new_manifest
+            if new_manifest and old_manifests.get(depot_id) != new_manifest
         ]
         if not depots:
             return []
