@@ -283,9 +283,8 @@ def parse_depots(
                 manifest_id = manifest
                 size = 0
 
-            if manifest_id:
+            if manifest_id and size > 0:
                 manifests[depot_id] = str(manifest_id)
-            if size > 0:
                 depot_sizes[depot_id] = size
 
         # Merge sub-DLC depots (their appinfo is fetched in the same PICS call)
