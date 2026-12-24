@@ -59,6 +59,7 @@ const pics = new PicsClient({ log });
 const provider = new ManifestProvider(PROVIDER_URL);
 let depotKeys = {};
 let keyLayerOf = () => null;
+let preloadDepotKeys = () => {};
 let remoteKeySource = null;
 let keyOrigins = {};
 let keySources = [];
@@ -185,6 +186,8 @@ async function handle(req, res, url) {
 
   if (url.pathname === "/keys" && req.method === "GET") {
     const depots = idList(url.searchParams.get("depots"));
+    // @DarKnight594: batch-load missing depots once so Claude's per-depot readFileSync doesn't 2GB OOM Node
+    preloadDepotKeys(depots);
     const have = {};
     const details = {};
     for (const depot of depots) {
@@ -330,6 +333,7 @@ async function main() {
     });
     depotKeys = loaded.keys;
     keyLayerOf = loaded.layerOf || (() => null);
+    preloadDepotKeys = loaded.preload || (() => {});
     remoteKeySource = loaded.remoteSource ?? null;
     keySources = loaded.sources;
     try {

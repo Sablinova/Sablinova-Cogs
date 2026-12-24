@@ -270,7 +270,32 @@ function createKeyLookup({ cacheFile, envKeys = {}, fileKeys = {}, remoteKeys = 
       },
     }
   );
-  return { keys, layerOf };
+  // @DarKnight594: Claude (stupid AI) originally made readCache() call fs.readFileSync(18MB)
+  // synchronously for EVERY depot in GET /keys, blowing past V8's 2 GB heap on -dkeys.
+  // Batch-preload all missing depots from one single read instead.
+  function preload(depots) {
+    if (!cacheFile || !Array.isArray(depots) || depots.length === 0) return;
+    const missing = [];
+    for (const raw of depots) {
+      const d = String(raw ?? "").trim();
+      if (!/^\d+$/.test(d)) continue;
+      if (has(cacheHits, d) || has(live, d) || has(envKeys, d) || has(fileKeys, d) || has(remoteKeys, d)) continue;
+      missing.push(d);
+    }
+    if (missing.length === 0) return;
+    let text;
+    try {
+      text = fs.readFileSync(cacheFile, "utf8");
+    } catch {
+      return;
+    }
+    for (const d of missing) {
+      const match = text.match(new RegExp(`"${d}"\\s*:\\s*"([0-9a-fA-F]{64})"`));
+      cacheHits[d] = match ? match[1].toLowerCase() : undefined;
+    }
+  }
+
+  return { keys, layerOf, preload };
 }
 
 async function ensureRemoteDepotKeys(url, cacheFile, warn, fetchImpl) {
@@ -328,11 +353,11 @@ export async function loadDepotKeys(
   const envKeys = depotKeysFromEnv(env.STEAM_DEPOT_KEYS);
   if (Object.keys(envKeys).length > 0) sources.push("env");
 
-  const { keys, layerOf } = createKeyLookup({
+  const { keys, layerOf, preload } = createKeyLookup({
     cacheFile: keysUrl ? cacheFile : undefined,
     envKeys,
     fileKeys,
     remoteKeys,
   });
-  return { keys, layerOf, remoteSource, sources };
+  return { keys, layerOf, preload, remoteSource, sources };
 }
