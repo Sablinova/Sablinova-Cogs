@@ -47,7 +47,14 @@ export function diffManifestFiles(oldManifest, newManifest) {
   removed.sort((a, b) => b.size - a.size);
   changed.sort((a, b) => Math.abs(b.size - b.old_size) - Math.abs(a.size - a.old_size));
 
-  return { added, removed, changed, unchanged, size_delta: sizeDelta };
+  return {
+    added,
+    removed,
+    changed,
+    unchanged,
+    size_delta: sizeDelta,
+    file_count: added.length + changed.length + unchanged,
+  };
 }
 
 /**

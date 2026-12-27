@@ -176,6 +176,27 @@ class SteamBridge:
         )
         return list(body.get("diffs") or [])
 
+    async def file_counts(self, manifests: dict, timeout: int = 120) -> dict[str, int]:
+        """Return ``{depot_id: file_count}`` for each depot manifest."""
+        depots = [
+            {"depot_id": str(depot_id), "manifest_id": str(manifest_id)}
+            for depot_id, manifest_id in (manifests or {}).items()
+            if str(depot_id).isdigit() and str(manifest_id).isdigit()
+        ]
+        if not depots:
+            return {}
+        body = await self._request(
+            "POST",
+            "/filecounts",
+            json={"depots": depots},
+            timeout=timeout,
+        )
+        return {
+            str(k): int(v)
+            for k, v in (body.get("counts") or {}).items()
+            if isinstance(v, (int, float))
+        }
+
     async def restart_sidecar(self) -> dict:
         """Ask the sidecar to exit so its service manager (or the cog) restarts it."""
         return await self._request("POST", "/admin/restart", timeout=10)

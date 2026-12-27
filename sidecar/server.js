@@ -38,6 +38,7 @@ import {
   DEFAULT_DEPOT_KEYS_URL,
 } from "./src/steam/depotkeys.js";
 import { ManifestProvider } from "./src/steam/provider.js";
+import { fetchDepotManifest } from "./src/steam/depot.js";
 import { rawAppInfo } from "./src/rawappinfo.js";
 import { diffDepots } from "./src/diffdepots.js";
 
@@ -286,6 +287,24 @@ async function handle(req, res, url) {
       log,
     });
     return send(res, 200, { diffs });
+  }
+
+  if (url.pathname === "/filecounts" && req.method === "POST") {
+    const body = await readBody(req);
+    const depots = Array.isArray(body.depots) ? body.depots : [];
+    const counts = {};
+    for (const entry of depots.slice(0, 20)) {
+      const depotId = String(entry?.depot_id ?? "").trim();
+      const manifestId = String(entry?.manifest_id ?? "").trim();
+      if (!/^\d+$/.test(depotId) || !/^\d+$/.test(manifestId)) continue;
+      try {
+        const manifest = await fetchDepotManifest({ depotId, manifestId, keys: depotKeys, provider });
+        counts[depotId] = manifest.files.filter((f) => !f.isDirectory).length;
+      } catch (error) {
+        log(`filecounts depot ${depotId} failed: ${error.message}`);
+      }
+    }
+    return send(res, 200, { counts });
   }
 
   if (url.pathname === "/admin/restart" && req.method === "POST") {
