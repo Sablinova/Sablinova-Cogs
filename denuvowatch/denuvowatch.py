@@ -926,6 +926,7 @@ class DepotRulesModal(discord.ui.Modal, title="Edit Depot Rules"):
             )
             return
 
+        await interaction.response.defer(ephemeral=True)
         await self.cog._save_depot_rules(new_rules)
         embed = self.cog._build_depot_rules_embed(new_rules)
         if self.source_message is not None:
@@ -933,7 +934,7 @@ class DepotRulesModal(discord.ui.Modal, title="Edit Depot Rules"):
                 await self.source_message.edit(embed=embed)
             except discord.HTTPException:
                 pass
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "✅ Depot rules updated and applied live.", embed=embed, ephemeral=True
         )
 
@@ -1762,6 +1763,26 @@ class DenuvoWatch(commands.Cog):
                         )
                         changes = True
 
+                        new_file_counts = dict(old.get("depot_file_counts", {}))
+                        for d in diffs:
+                            if not d.get("error") and isinstance(d.get("file_count"), int):
+                                new_file_counts[str(d["depot_id"])] = d["file_count"]
+                        missing_fc = {
+                            did: mid
+                            for did, mid in new_manifests.items()
+                            if did not in new_file_counts or old_manifests.get(did) != mid
+                        }
+                        # Avoid re-fetching depots already counted by diffs
+                        for d in diffs:
+                            if not d.get("error") and isinstance(d.get("file_count"), int):
+                                missing_fc.pop(str(d["depot_id"]), None)
+                        if missing_fc:
+                            try:
+                                new_file_counts.update(await self.steam.file_counts(missing_fc))
+                            except Exception as e:
+                                print(f"[DenuvoWatch][WARN] file counts for {appid} failed: {e}")
+                        new_file_counts = {did: fc for did, fc in new_file_counts.items() if did in new_manifests}
+
                         history = await self._load_history()
                         game_history = history.setdefault(appid_str, {})
                         if old_build and old.get("manifests"):
@@ -1774,6 +1795,7 @@ class DenuvoWatch(commands.Cog):
                                 game_history[old_build] = {
                                     "manifests": old["manifests"],
                                     "depot_sizes": old.get("depot_sizes", {}),
+                                    "depot_file_counts": old.get("depot_file_counts", {}),
                                 }
                         if len(game_history) > 3:
                             oldest = list(game_history.keys())[0]
@@ -1781,6 +1803,7 @@ class DenuvoWatch(commands.Cog):
                         await self._save_history(history)
                         games[appid_str]["manifests"] = new_manifests
                         games[appid_str]["depot_sizes"] = new_depot_sizes
+                        games[appid_str]["depot_file_counts"] = new_file_counts
                     else:
                         print(f"[INFO] {new['name']}: buildid {old_build} → {new_build} but no tracked depot changed (likely non-windows push) — ignoring.")
 
@@ -1956,6 +1979,13 @@ class DenuvoWatch(commands.Cog):
                 entry["released"] = True
             entry["manifests"] = manifests
             entry["depot_sizes"] = depot_sizes
+            if manifests and self.steam.connected:
+                try:
+                    entry["depot_file_counts"] = await self.steam.file_counts(manifests)
+                except Exception:
+                    entry["depot_file_counts"] = {}
+            else:
+                entry["depot_file_counts"] = {}
 
             games[appid_str] = entry
             await self._save_games(games)
@@ -2501,11 +2531,24 @@ class DenuvoWatch(commands.Cog):
         if index == 0:
             manifests = info.get("manifests", {})
             depot_sizes = info.get("depot_sizes", {})
+            depot_file_counts = dict(info.get("depot_file_counts", {}))
             build_id = info.get("build_id", "unknown")
             label = f"Current (build `{build_id}`)"
             if not manifests and not depot_sizes:
                 await ctx.send("No depot data recorded yet — run `dforcecheck` to populate.")
                 return
+            missing_fc = {did: mid for did, mid in manifests.items() if did not in depot_file_counts}
+            if missing_fc and self.steam.connected:
+                try:
+                    fetched_fc = await self.steam.file_counts(missing_fc)
+                    if fetched_fc:
+                        depot_file_counts.update(fetched_fc)
+                        all_games = await self._load_games()
+                        if str(appid) in all_games:
+                            all_games[str(appid)]["depot_file_counts"] = depot_file_counts
+                            await self._save_games(all_games)
+                except Exception:
+                    pass
         else:
             history = await self._load_history()
             game_history = history.get(str(appid), {})
@@ -2516,19 +2559,30 @@ class DenuvoWatch(commands.Cog):
             build_id, entry = history_entries[index - 1]
             manifests = entry["manifests"]
             depot_sizes = entry.get("depot_sizes", {})
+            depot_file_counts = entry.get("depot_file_counts", {})
             label = f"Previous {index} (build `{build_id}`)"
 
         all_depots = set(list(manifests.keys()) + list(depot_sizes.keys()))
         lines = []
         total = 0
+        total_files = 0
+        has_any_count = False
         for depot_id in sorted(all_depots):
             size_bytes = depot_sizes.get(depot_id, 0)
             size_str = format_size(size_bytes) if size_bytes > 0 else "unknown"
             manifest_str = f" → `{manifests[depot_id]}`" if show_manifests and depot_id in manifests else ""
-            lines.append(f"Depot `{depot_id}` `{size_str}`{manifest_str}")
+            fc = depot_file_counts.get(depot_id)
+            if isinstance(fc, int) and fc >= 0:
+                count_str = f" ({fc:,} files)"
+                total_files += fc
+                has_any_count = True
+            else:
+                count_str = ""
+            lines.append(f"Depot `{depot_id}` `{size_str}`{manifest_str}{count_str}")
             total += size_bytes
 
-        lines.append(f"\n**Total: `{format_size(total)}`**")
+        total_files_str = f" ({total_files:,} files)" if has_any_count else ""
+        lines.append(f"\n**Total: `{format_size(total)}`{total_files_str}**")
 
         embed = discord.Embed(
             title=f"📦 Depot Info — {info['name']}",
