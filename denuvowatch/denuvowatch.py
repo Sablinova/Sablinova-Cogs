@@ -1806,6 +1806,22 @@ class DenuvoWatch(commands.Cog):
                         games[appid_str]["depot_file_counts"] = new_file_counts
                     else:
                         print(f"[INFO] {new['name']}: buildid {old_build} → {new_build} but no tracked depot changed (likely non-windows push) — ignoring.")
+                elif full_refresh:
+                    existing_manifests = old.get("manifests", {})
+                    existing_fc = old.get("depot_file_counts", {})
+                    missing_fc = {
+                        did: mid for did, mid in existing_manifests.items()
+                        if did not in existing_fc
+                    }
+                    if missing_fc:
+                        try:
+                            fetched_fc = await self.steam.file_counts(missing_fc)
+                            if fetched_fc:
+                                merged_fc = dict(existing_fc)
+                                merged_fc.update(fetched_fc)
+                                games[appid_str]["depot_file_counts"] = merged_fc
+                        except Exception as e:
+                            print(f"[DenuvoWatch][WARN] file counts backfill for {appid} failed: {e}")
 
                 update_fields = {
                     "name": new["name"],
@@ -2502,6 +2518,7 @@ class DenuvoWatch(commands.Cog):
         """Show depot info for a game on this server's watchlist."""
         if not await self._require_guild(ctx):
             return
+        await ctx.defer()
         query = query.strip("\"' \t\r\n")
         games = await self._guild_games(ctx.guild)
 
@@ -2559,8 +2576,18 @@ class DenuvoWatch(commands.Cog):
             build_id, entry = history_entries[index - 1]
             manifests = entry["manifests"]
             depot_sizes = entry.get("depot_sizes", {})
-            depot_file_counts = entry.get("depot_file_counts", {})
+            depot_file_counts = dict(entry.get("depot_file_counts", {}))
             label = f"Previous {index} (build `{build_id}`)"
+            missing_fc = {did: mid for did, mid in manifests.items() if did not in depot_file_counts}
+            if missing_fc and self.steam.connected:
+                try:
+                    fetched_fc = await self.steam.file_counts(missing_fc)
+                    if fetched_fc:
+                        depot_file_counts.update(fetched_fc)
+                        entry["depot_file_counts"] = depot_file_counts
+                        await self._save_history(history)
+                except Exception:
+                    pass
 
         all_depots = set(list(manifests.keys()) + list(depot_sizes.keys()))
         lines = []
