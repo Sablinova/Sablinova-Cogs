@@ -1653,6 +1653,7 @@ class DenuvoWatch(commands.Cog):
             )
             results = [r for r in raw if isinstance(r, tuple)]
             changed_appids = set()
+            fc_backfill_targets: list[tuple[str, dict]] = []
 
             for appid_str, new in results:
                 if new is None:
@@ -1814,14 +1815,7 @@ class DenuvoWatch(commands.Cog):
                         if did not in existing_fc
                     }
                     if missing_fc:
-                        try:
-                            fetched_fc = await self.steam.file_counts(missing_fc)
-                            if fetched_fc:
-                                merged_fc = dict(existing_fc)
-                                merged_fc.update(fetched_fc)
-                                games[appid_str]["depot_file_counts"] = merged_fc
-                        except Exception as e:
-                            print(f"[DenuvoWatch][WARN] file counts backfill for {appid} failed: {e}")
+                        fc_backfill_targets.append((appid_str, missing_fc))
 
                 update_fields = {
                     "name": new["name"],
@@ -1932,6 +1926,24 @@ class DenuvoWatch(commands.Cog):
                     if ts:
                         games[appid_str]["advance_access_ts"] = ts
                         print(f"[INFO] {games[appid_str].get('name', appid_str)}: advanced access set to {ts}.")
+
+                if fc_backfill_targets:
+                    fc_sem = asyncio.Semaphore(6)
+
+                    async def _fc_one(aid: str, missing: dict):
+                        async with fc_sem:
+                            try:
+                                return aid, await self.steam.file_counts(missing)
+                            except Exception as e:
+                                print(f"[DenuvoWatch][WARN] file counts backfill for {aid} failed: {e}")
+                                return aid, {}
+
+                    fc_results = await asyncio.gather(*[_fc_one(aid, missing) for aid, missing in fc_backfill_targets])
+                    for aid, fetched_fc in fc_results:
+                        if fetched_fc and aid in games:
+                            merged_fc = dict(games[aid].get("depot_file_counts", {}))
+                            merged_fc.update(fetched_fc)
+                            games[aid]["depot_file_counts"] = merged_fc
 
             await self._save_games(games)
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Check complete.")
