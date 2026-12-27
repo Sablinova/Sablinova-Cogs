@@ -293,17 +293,19 @@ async function handle(req, res, url) {
     const body = await readBody(req);
     const depots = Array.isArray(body.depots) ? body.depots : [];
     const counts = {};
-    for (const entry of depots.slice(0, 20)) {
-      const depotId = String(entry?.depot_id ?? "").trim();
-      const manifestId = String(entry?.manifest_id ?? "").trim();
-      if (!/^\d+$/.test(depotId) || !/^\d+$/.test(manifestId)) continue;
-      try {
-        const manifest = await fetchDepotManifest({ depotId, manifestId, keys: depotKeys, provider });
-        counts[depotId] = manifest.files.filter((f) => !f.isDirectory).length;
-      } catch (error) {
-        log(`filecounts depot ${depotId} failed: ${error.message}`);
-      }
-    }
+    await Promise.all(
+      depots.slice(0, 20).map(async (entry) => {
+        const depotId = String(entry?.depot_id ?? "").trim();
+        const manifestId = String(entry?.manifest_id ?? "").trim();
+        if (!/^\d+$/.test(depotId) || !/^\d+$/.test(manifestId)) return;
+        try {
+          const manifest = await fetchDepotManifest({ depotId, manifestId, keys: depotKeys, provider });
+          counts[depotId] = manifest.files.filter((f) => !f.isDirectory).length;
+        } catch (error) {
+          log(`filecounts depot ${depotId} failed: ${error.message}`);
+        }
+      })
+    );
     return send(res, 200, { counts });
   }
 
