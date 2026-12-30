@@ -2404,17 +2404,15 @@ class DenuvoWatch(commands.Cog):
             aa = snapshot.get("advance_access_ts")
             if aa:
                 embed.add_field(name="Advanced Access", value=f"<t:{aa}:F>", inline=True)
-            release_field = release_display(snapshot)
-            if release_field:
-                embed.add_field(name="Release Date", value=release_field, inline=True)
+            release_field = release_display(snapshot) or "Coming soon / TBA"
+            embed.add_field(name="Release Date", value=release_field, inline=True)
         if snapshot.get("header"):
             embed.set_thumbnail(url=snapshot["header"])
         embed.set_footer(text=f"AppID {appid}")
         embed.timestamp = datetime.now(timezone.utc)
         await ctx.send(embed=embed)
 
-    @dcheck.autocomplete("query")
-    async def dcheck_query_autocomplete(self, interaction: discord.Interaction, current: str):
+    async def _steam_game_autocomplete(self, interaction: discord.Interaction, current: str):
         current = current.strip()
         choices = []
         seen = set()
@@ -2463,6 +2461,10 @@ class DenuvoWatch(commands.Cog):
                     break
 
         return choices[:25]
+
+    @dcheck.autocomplete("query")
+    async def dcheck_query_autocomplete(self, interaction: discord.Interaction, current: str):
+        return await self._steam_game_autocomplete(interaction, current)
 
     @commands.hybrid_command(name="dforcecheck")
     @owner_only()
@@ -2527,37 +2529,70 @@ class DenuvoWatch(commands.Cog):
         show_manifests="Also show manifest IDs (default: False)"
     )
     async def ddepots(self, ctx: commands.Context, query: str, index: int = 0, show_manifests: bool = False):
-        """Show depot info for a game on this server's watchlist."""
+        """Show depot info for a game (watchlisted or unlisted)."""
         if not await self._require_guild(ctx):
             return
         await ctx.defer()
         query = query.strip("\"' \t\r\n")
-        games = await self._guild_games(ctx.guild)
+        guild_games = await self._guild_games(ctx.guild)
+        all_games = await self._load_games()
 
         appid = None
         if query.isdigit():
             appid = int(query)
         else:
             query_norm = normalize_game_name(query)
-            for appid_str, info in games.items():
+            for appid_str, info in guild_games.items():
                 if query_norm in normalize_game_name(info["name"]):
                     appid = int(appid_str)
                     break
+            if appid is None:
+                for appid_str, info in all_games.items():
+                    if query_norm in normalize_game_name(info["name"]):
+                        appid = int(appid_str)
+                        break
+            if appid is None:
+                appid = await resolve_best_game_match(query, "game", runner=self._run_in_pool)
 
         if appid is None:
-            await ctx.send(f"❌ `{query}` not found in this server's watchlist.")
+            await ctx.send(f"❌ Couldn't resolve `{query}` to a Steam game.")
             return
 
-        info = games.get(str(appid))
-        if not info:
-            await ctx.send(f"❌ `{query}` not found in this server's watchlist.")
+        in_watchlist = str(appid) in guild_games or str(appid) in all_games
+        if not in_watchlist and not await self._can_check_unlisted(ctx.author):
+            await ctx.send("❌ You don't have permission to check games that aren't on the watchlist.")
             return
 
         if index < 0 or index > 3:
             await ctx.send("❌ Index must be 0 (current), 1, 2, or 3.")
             return
 
-        if index == 0:
+        info = guild_games.get(str(appid)) or all_games.get(str(appid))
+        if not info:
+            if index > 0:
+                await ctx.send("❌ Previous build history is only recorded for watchlisted games (`index=0` works for unlisted games).")
+                return
+            rules = await self._get_depot_rules()
+            subdlc = [int(d) for d in rules.get("subdlc_appids", {}).get(str(appid), []) if str(d).isdigit()]
+            appinfos = await self._appinfo_many([appid, *subdlc])
+            appinfo = appinfos.get(appid, {})
+            if not appinfo:
+                await ctx.send(f"❌ Couldn't fetch PICS depot data for AppID `{appid}`.")
+                return
+            build_id, _, manifests, depot_sizes = parse_depots(appid, appinfo, appinfos, rules=rules)
+            if not manifests and not depot_sizes:
+                await ctx.send(f"No tracked Windows depots found for AppID `{appid}`.")
+                return
+            game_name = (appinfo.get("common") or {}).get("name") or f"AppID {appid}"
+            info = {"name": game_name}
+            depot_file_counts = {}
+            if self.steam.connected:
+                try:
+                    depot_file_counts = await self.steam.file_counts(manifests)
+                except Exception:
+                    pass
+            label = f"Current (build `{build_id or 'unknown'}`)"
+        elif index == 0:
             manifests = info.get("manifests", {})
             depot_sizes = info.get("depot_sizes", {})
             depot_file_counts = dict(info.get("depot_file_counts", {}))
@@ -2572,7 +2607,6 @@ class DenuvoWatch(commands.Cog):
                     fetched_fc = await self.steam.file_counts(missing_fc)
                     if fetched_fc:
                         depot_file_counts.update(fetched_fc)
-                        all_games = await self._load_games()
                         if str(appid) in all_games:
                             all_games[str(appid)]["depot_file_counts"] = depot_file_counts
                             await self._save_games(all_games)
@@ -2635,7 +2669,7 @@ class DenuvoWatch(commands.Cog):
 
     @ddepots.autocomplete("query")
     async def ddepots_query_autocomplete(self, interaction: discord.Interaction, current: str):
-        return await self._game_name_autocomplete(interaction, current)
+        return await self._steam_game_autocomplete(interaction, current)
 
     @commands.hybrid_command(name="dkeys")
     @discord.app_commands.describe(
