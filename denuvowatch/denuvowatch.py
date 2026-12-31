@@ -320,6 +320,47 @@ def parse_depots(
     except Exception:
         return None, None, {}, {}
 
+
+def parse_depot_download_sizes(
+    appid: int,
+    appinfo: dict,
+    tracked_depots,
+    dlc_appinfos: dict | None = None,
+    rules: dict | None = None,
+) -> dict[str, int]:
+    """Return ``{depot_id: download_bytes}`` from PICS for the given tracked depots."""
+    wanted = {str(d) for d in (tracked_depots or ())}
+    if not wanted:
+        return {}
+    dlc_appinfos = dlc_appinfos or {}
+    rules = rules or {}
+    subdlc_map = rules.get("subdlc_appids", SUBDLC_APPIDS)
+    out: dict[str, int] = {}
+
+    sources = [depots_of(appinfo)]
+    for dlc_appid in subdlc_map.get(str(appid), []):
+        try:
+            sources.append(depots_of(dlc_appinfos.get(int(dlc_appid), {})))
+        except Exception:
+            pass
+
+    for depots in sources:
+        for depot_id in wanted:
+            if depot_id in out:
+                continue
+            depot_info = depots.get(depot_id)
+            if not isinstance(depot_info, dict):
+                continue
+            manifest = depot_info.get("manifests", {}).get("public")
+            if isinstance(manifest, dict):
+                try:
+                    dl = int(manifest.get("download", 0) or 0)
+                except (TypeError, ValueError):
+                    dl = 0
+                if dl > 0:
+                    out[depot_id] = dl
+    return out
+
 def dlc_appids_from_pics(appinfo: dict) -> list:
     """DLC app ids listed in a PICS appinfo's `extended.listofdlc`."""
     try:
@@ -1805,6 +1846,9 @@ class DenuvoWatch(commands.Cog):
                         games[appid_str]["manifests"] = new_manifests
                         games[appid_str]["depot_sizes"] = new_depot_sizes
                         games[appid_str]["depot_file_counts"] = new_file_counts
+                        games[appid_str]["depot_download_sizes"] = parse_depot_download_sizes(
+                            appid, appinfos.get(appid, {}), new_manifests.keys(), appinfos, rules=rules
+                        )
                     else:
                         print(f"[INFO] {new['name']}: buildid {old_build} → {new_build} but no tracked depot changed (likely non-windows push) — ignoring.")
                 elif full_refresh:
@@ -1911,6 +1955,13 @@ class DenuvoWatch(commands.Cog):
                         games[appid_str]["manifests"] = manifests
                     if depot_sizes:
                         games[appid_str]["depot_sizes"] = depot_sizes
+                    if manifests or depot_sizes:
+                        aid = int(appid_str)
+                        dl_sizes = parse_depot_download_sizes(
+                            aid, appinfos.get(aid, {}), (manifests or depot_sizes).keys(), appinfos, rules=rules
+                        )
+                        if dl_sizes:
+                            games[appid_str]["depot_download_sizes"] = dl_sizes
 
                 aa_targets = [
                     a for a in target_ids
@@ -2379,8 +2430,22 @@ class DenuvoWatch(commands.Cog):
                     snapshot["advance_access_ts"] = await self._run_in_pool(fetch_advance_access, appid)
 
             depot_sizes = stored.get("depot_sizes", {})
+            depot_download_sizes = stored.get("depot_download_sizes", {})
             if not depot_sizes:
                 _, depot_sizes = await self.get_total_size_with_dlc(appid)
+            if depot_sizes and not depot_download_sizes and self.steam.connected:
+                try:
+                    rules = await self._get_depot_rules()
+                    subdlc = [int(d) for d in rules.get("subdlc_appids", {}).get(str(appid), []) if str(d).isdigit()]
+                    infos = await self._appinfo_many([appid, *subdlc])
+                    depot_download_sizes = parse_depot_download_sizes(
+                        appid, infos.get(appid, {}), depot_sizes.keys(), infos, rules=rules
+                    )
+                    if in_watchlist and depot_download_sizes:
+                        games[str(appid)]["depot_download_sizes"] = depot_download_sizes
+                        await self._save_games(games)
+                except Exception:
+                    pass
 
         embed = discord.Embed(
             title=f"🔍 {snapshot['name']}",
@@ -2396,7 +2461,13 @@ class DenuvoWatch(commands.Cog):
         embed.add_field(name="Watchlist", value="👁️ Watching" if in_watchlist else "➕ Use `dadd`", inline=True)
         if depot_sizes:
             total = sum(depot_sizes.values())
-            embed.add_field(name="Build Size", value=format_size(total), inline=True)
+            dl_total = sum(depot_download_sizes.get(did, 0) for did in depot_sizes)
+            size_text = (
+                f"{format_size(dl_total)} ({format_size(total)})"
+                if dl_total > 0
+                else format_size(total)
+            )
+            embed.add_field(name="Build Size", value=size_text, inline=True)
         if not is_coming_soon and snapshot.get("build_time"):
             embed.add_field(name="Build Pushed", value=f"<t:{snapshot['build_time']}:R>", inline=True)
 
@@ -2424,10 +2495,10 @@ class DenuvoWatch(commands.Cog):
                 guild_games = await self._guild_games(guild)
             except Exception:
                 guild_games = {}
-            cl = current.lower()
+            cl_norm = normalize_game_name(current)
             for appid_str, info in guild_games.items():
                 name = info.get("name", "")
-                if cl in name.lower():
+                if not cl_norm or cl_norm in normalize_game_name(name):
                     choices.append(discord.app_commands.Choice(name=name[:100], value=name[:100]))
                     seen.add(appid_str)
 
