@@ -2462,12 +2462,9 @@ class DenuvoWatch(commands.Cog):
         if depot_sizes:
             total = sum(depot_sizes.values())
             dl_total = sum(depot_download_sizes.get(did, 0) for did in depot_sizes)
-            size_text = (
-                f"{format_size(dl_total)} ({format_size(total)})"
-                if dl_total > 0
-                else format_size(total)
-            )
-            embed.add_field(name="Build Size", value=size_text, inline=True)
+            if dl_total > 0:
+                embed.add_field(name="Download Size", value=format_size(dl_total), inline=True)
+            embed.add_field(name="Install Size", value=format_size(total), inline=True)
         if not is_coming_soon and snapshot.get("build_time"):
             embed.add_field(name="Build Pushed", value=f"<t:{snapshot['build_time']}:R>", inline=True)
 
